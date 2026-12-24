@@ -40,3 +40,7 @@ The test writes the firmware-supplied address and compares the full register on 
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the processor accepted the firmware-supplied address and returned it on readback. The probe restored the original zero register and verified it before powering the processor off. A second read-only insertion confirmed the original power request and status. This result verifies the address register only. Register-window access, firmware startup, interrupts, and frame capture still need separate tests.
 
 The tablet responded throughout the probe and the immediate power check. It became unreachable on a later check. It had also required a restart after a freeze before this probe ran. System stability after the probe remains unverified.
+
+## Follow-up control and watchdog recovery
+
+After an hour on the same boot with the probe unloaded, the tablet ran `cycle=1 check_config_base=1` once. The zero base and the return to off were confirmed again. It then became unreachable and rebooted. Linux reported watchdog boot status `0x20` (`WDIOF_CARDRESET`) after recovery. The streamed kernel log captured the test and restoration before the connection dropped. The control confirms that this instability can occur without a base-address write. The power transition and the sideband read remain possible contributors.

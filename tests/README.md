@@ -7,3 +7,5 @@ The script returns fixed yes-or-no labels. It does not open or record from a cam
 The [firmware registration test](registration/README.md) is a temporary kernel module for checking the next stage on Bay Trail systems that expose the camera processor beneath the graphics device.
 
 The [sensor identification test](sensor/README.md) checks whether an MT9M114 sensor answers on its control bus and reports the expected chip ID.
+
+The [interrupt tests](interrupt/README.md) check isolated software dispatch and observe the stock graphics driver's interrupt registers without changing device registers.

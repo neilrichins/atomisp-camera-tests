@@ -1,0 +1,103 @@
+--- a/drivers/gpu/drm/i915/i915_drv.h
++++ b/drivers/gpu/drm/i915/i915_drv.h
+@@ -194,6 +194,9 @@
+ };
+ 
+ struct drm_i915_private {
++	int atomisp_test_irq;
++	bool atomisp_test_pending;
++
+ 	struct drm_device drm;
+ 
+ 	struct intel_display display;
+--- a/drivers/gpu/drm/i915/i915_irq.c
++++ b/drivers/gpu/drm/i915/i915_irq.c
+@@ -29,6 +29,8 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/circ_buf.h>
++#include <linux/irq.h>
++#include <linux/moduleparam.h>
+ #include <linux/slab.h>
+ #include <linux/sysrq.h>
+ 
+@@ -1649,6 +1651,45 @@
+ 		dp_aux_irq_handler(dev_priv);
+ }
+ 
++static bool atomisp_irq_test;
++module_param_named(atomisp_irq_test, atomisp_irq_test, bool, 0400);
++MODULE_PARM_DESC(atomisp_irq_test,
++		 "Run one synthetic AtomISP dispatch from the Bay Trail graphics handler");
++
++static irqreturn_t atomisp_test_child_irq(int irq, void *data)
++{
++	struct drm_i915_private *i915 = data;
++
++	drm_info(&i915->drm, "AtomISP IRQ test: synthetic child reached from graphics IRQ handler\n");
++	return IRQ_HANDLED;
++}
++
++static void atomisp_test_irq_init(struct drm_i915_private *i915)
++{
++	int irq, ret;
++
++	if (!atomisp_irq_test || !IS_VALLEYVIEW(i915))
++		return;
++
++	irq = irq_alloc_desc(0);
++	if (irq < 0) {
++		drm_warn(&i915->drm, "AtomISP IRQ test: allocation failed (%d)\n", irq);
++		return;
++	}
++
++	irq_set_chip_and_handler(irq, &dummy_irq_chip, handle_simple_irq);
++	irq_clear_status_flags(irq, IRQ_NOREQUEST);
++	ret = request_irq(irq, atomisp_test_child_irq, 0, "atomisp-irq-test", i915);
++	if (ret) {
++		irq_free_desc(irq);
++		drm_warn(&i915->drm, "AtomISP IRQ test: request failed (%d)\n", ret);
++		return;
++	}
++
++	i915->atomisp_test_irq = irq;
++	i915->atomisp_test_pending = true;
++}
++
+ static irqreturn_t valleyview_irq_handler(int irq, void *arg)
+ {
+ 	struct drm_i915_private *dev_priv = arg;
+@@ -1675,6 +1716,12 @@
+ 
+ 		ret = IRQ_HANDLED;
+ 
++		/* Exercise the dispatch route without enabling an ISP source. */
++		if (dev_priv->atomisp_test_pending) {
++			dev_priv->atomisp_test_pending = false;
++			generic_handle_irq(dev_priv->atomisp_test_irq);
++		}
++
+ 		/*
+ 		 * Theory on interrupt generation, based on empirical evidence:
+ 		 *
+@@ -4389,6 +4436,8 @@
+ 	struct drm_device *dev = &dev_priv->drm;
+ 	int i;
+ 
++	atomisp_test_irq_init(dev_priv);
++
+ 	INIT_WORK(&dev_priv->l3_parity.error_work, ivb_parity_work);
+ 	for (i = 0; i < MAX_L3_SLICES; ++i)
+ 		dev_priv->l3_parity.remap_info[i] = NULL;
+@@ -4456,6 +4505,11 @@
+ {
+ 	int i;
+ 
++	if (i915->atomisp_test_irq) {
++		free_irq(i915->atomisp_test_irq, i915);
++		irq_free_desc(i915->atomisp_test_irq);
++	}
++
+ 	for (i = 0; i < MAX_L3_SLICES; ++i)
+ 		kfree(i915->l3_parity.remap_info[i]);
+ }

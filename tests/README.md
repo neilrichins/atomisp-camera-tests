@@ -9,3 +9,5 @@ The [firmware registration test](registration/README.md) is a temporary kernel m
 The [sensor identification test](sensor/README.md) checks whether an MT9M114 sensor answers on its control bus and reports the expected chip ID.
 
 The [interrupt tests](interrupt/README.md) check isolated software dispatch and observe the stock graphics driver's interrupt registers without changing device registers.
+
+The [power-controller test](power/README.md) checks and optionally cycles an idle Bay Trail AtomISP through its power controller.

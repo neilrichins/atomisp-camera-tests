@@ -5,3 +5,5 @@
 The script returns fixed yes-or-no labels. It does not open or record from a camera. A missing video device confirms that applications have no video node to open. Firmware enumeration alone does not verify the physical sensor.
 
 The [firmware registration test](registration/README.md) is a temporary kernel module for checking the next stage on Bay Trail systems that expose the camera processor beneath the graphics device.
+
+The [sensor identification test](sensor/README.md) checks whether an MT9M114 sensor answers on its control bus and reports the expected chip ID.

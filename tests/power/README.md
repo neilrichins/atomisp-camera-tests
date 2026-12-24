@@ -18,3 +18,7 @@ By default, the module reads the processor's power request and status. Passing `
 ## Verified result
 
 On a Bay Trail tablet with Debian kernel `6.1.0-59-amd64`, the status initially reported off. The controller acknowledged the transition to on and the return to off. A second module insertion in read-only mode independently confirmed the original off state.
+
+## Interrupt follow-up
+
+A separate experimental test reached the powered-on state but returned an input/output error while checking the firmware-provided interrupt-register window. No camera interrupt was confirmed. A repeat timed out waiting for power-on acknowledgment. The controller acknowledged restoration to off in both runs. The published module remains a power-only test.

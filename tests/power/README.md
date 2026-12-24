@@ -30,3 +30,13 @@ The option `cycle=1 check_config_base=1` adds one sideband configuration read af
 On the test Bay Trail tablet, the power controller acknowledged on, the configuration register returned a zero base, and the controller acknowledged restoration to off. This test did not establish a usable register mapping. The presence of a firmware resource and an acknowledged power transition do not establish that the address is programmed in the processor's configuration registers.
 
 The power and sideband sequence was checked against the [HP camera driver package](https://ftp.hp.com/pub/softpaq/sp72501-73000/sp72640.html).
+
+## Experimental base-address write and readback
+
+The explicit options `cycle=1 verify_config_base_write=1` select a single configuration write and restoration test for HP board `815D`. The module needs an unclaimed, aligned 4 MiB memory window from the Advanced Configuration and Power Interface (ACPI) tables. It checks the sideband vendor and device ID, requires memory decoding and bus mastering to be disabled, and only writes when the initial Base Address Register (BAR) is zero.
+
+The test writes the firmware-supplied address and compares the full register on readback. After any write attempt it writes back the saved register value and verifies restoration before returning the processor to its original off state. The kernel log reports the address readback, register restoration, and power restoration separately. The test only uses the sideband configuration interface. It leaves the processor's command and interrupt registers untouched and does not access the camera register window.
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the processor accepted the firmware-supplied address and returned it on readback. The probe restored the original zero register and verified it before powering the processor off. A second read-only insertion confirmed the original power request and status. This result verifies the address register only. Register-window access, firmware startup, interrupts, and frame capture still need separate tests.
+
+The tablet responded throughout the probe and the immediate power check. It became unreachable on a later check. It had also required a restart after a freeze before this probe ran. System stability after the probe remains unverified.

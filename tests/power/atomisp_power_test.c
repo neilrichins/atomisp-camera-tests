@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/acpi.h>
 #include <linux/delay.h>
+#include <linux/dmi.h>
+#include <linux/ioport.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/sizes.h>
 
 #include <asm/iosf_mbi.h>
 
@@ -14,6 +17,7 @@
 #define ISP_POWER_OFF 3
 #define ISP_FUSE_DISABLED BIT(26)
 #define BAY_TRAIL_ISP_CONFIG_PORT 0x1c
+#define ISP_WINDOW_SIZE SZ_4M
 
 static bool cycle;
 module_param(cycle, bool, 0400);
@@ -22,6 +26,10 @@ MODULE_PARM_DESC(cycle, "Temporarily power on an idle Bay Trail ISP, then restor
 static bool check_config_base;
 module_param(check_config_base, bool, 0400);
 MODULE_PARM_DESC(check_config_base, "During a power cycle, read the ISP sideband base once");
+
+static bool verify_config_base_write;
+module_param(verify_config_base_write, bool, 0400);
+MODULE_PARM_DESC(verify_config_base_write, "On board 815D, verify one ISP base write and restore it");
 
 static int isp_read_power(u32 *state)
 {
@@ -55,7 +63,7 @@ static int isp_set_power(u32 desired)
 	return -ETIMEDOUT;
 }
 
-static int isp_find_firmware_child(resource_size_t *firmware_base)
+static int isp_find_firmware_child(struct resource *window)
 {
 	struct pci_dev *graphics;
 	struct pci_dev *isp;
@@ -103,13 +111,88 @@ static int isp_find_firmware_child(resource_size_t *firmware_base)
 
 	ret = -ENXIO;
 	resource_list_for_each_entry(entry, &resources) {
-		if (resource_type(entry->res) == IORESOURCE_MEM && entry->res->start) {
-			*firmware_base = entry->res->start;
-			ret = 0;
+		if (resource_type(entry->res) != IORESOURCE_MEM || !entry->res->start)
+			continue;
+		if (!ret) {
+			ret = -EINVAL;
 			break;
 		}
+		window->start = entry->res->start;
+		window->end = entry->res->end;
+		ret = 0;
+		if (!verify_config_base_write)
+			break;
 	}
 	acpi_dev_free_resource_list(&resources);
+	return ret;
+}
+
+static int isp_config_read(u32 offset, u32 *value)
+{
+	return iosf_mbi_read(BAY_TRAIL_ISP_CONFIG_PORT, MBI_REG_READ, offset, value);
+}
+
+static int isp_config_write_base(u32 value)
+{
+	return iosf_mbi_write(BAY_TRAIL_ISP_CONFIG_PORT, MBI_REG_WRITE,
+			      PCI_BASE_ADDRESS_0, value);
+}
+
+static int isp_verify_base_write(u32 firmware_base)
+{
+	u32 identity, command, original, observed;
+	int ret, restore;
+
+	ret = isp_config_read(PCI_VENDOR_ID, &identity);
+	if (ret)
+		return ret;
+	if (identity != ((0x0f38 << 16) | PCI_VENDOR_ID_INTEL)) {
+		pr_err("atomisp_power_test: sideband device identity did not match Bay Trail ISP\n");
+		return -ENODEV;
+	}
+
+	ret = isp_config_read(PCI_COMMAND, &command);
+	if (ret)
+		return ret;
+	if (command & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)) {
+		pr_err("atomisp_power_test: memory decode or bus mastering is active\n");
+		return -EBUSY;
+	}
+
+	ret = isp_config_read(PCI_BASE_ADDRESS_0, &original);
+	if (ret)
+		return ret;
+	if (original) {
+		pr_err("atomisp_power_test: base write requires a zero initial register\n");
+		return -EBUSY;
+	}
+
+	pr_info("atomisp_power_test: verified idle ISP configuration, testing base write\n");
+	ret = isp_config_write_base(firmware_base);
+	if (!ret) {
+		ret = isp_config_read(PCI_BASE_ADDRESS_0, &observed);
+		if (!ret && observed != firmware_base)
+			ret = -EIO;
+	}
+	if (ret)
+		pr_err("atomisp_power_test: ISP base write/readback failed (%d)\n", ret);
+	else
+		pr_info("atomisp_power_test: programmed ISP base matched firmware\n");
+
+	/* A failed write transaction may still have reached the device. */
+	restore = isp_config_write_base(original);
+	if (!restore) {
+		restore = isp_config_read(PCI_BASE_ADDRESS_0, &observed);
+		if (!restore && observed != original)
+			restore = -EIO;
+	}
+	if (restore) {
+		pr_err("atomisp_power_test: original ISP base restoration failed (%d)\n",
+		       restore);
+		return restore;
+	}
+
+	pr_info("atomisp_power_test: original ISP base restored and verified\n");
 	return ret;
 }
 
@@ -118,8 +201,7 @@ static int isp_read_config_base(resource_size_t firmware_base)
 	u32 config_value;
 	int ret;
 
-	ret = iosf_mbi_read(BAY_TRAIL_ISP_CONFIG_PORT, MBI_REG_READ,
-			    PCI_BASE_ADDRESS_0, &config_value);
+	ret = isp_config_read(PCI_BASE_ADDRESS_0, &config_value);
 	if (ret) {
 		pr_err("atomisp_power_test: sideband base read failed (%d)\n", ret);
 		return ret;
@@ -144,18 +226,32 @@ static int isp_read_config_base(resource_size_t firmware_base)
 
 static int __init atomisp_power_test_init(void)
 {
-	resource_size_t firmware_base;
+	struct resource window = {};
 	u32 state;
 	int ret;
 	int restore;
 
 	if (!iosf_mbi_available())
 		return -ENODEV;
-	if (check_config_base && !cycle)
+	if ((check_config_base || verify_config_base_write) && !cycle)
 		return -EINVAL;
-	ret = isp_find_firmware_child(&firmware_base);
+	if (check_config_base && verify_config_base_write)
+		return -EINVAL;
+	if (verify_config_base_write && !dmi_match(DMI_BOARD_NAME, "815D"))
+		return -ENODEV;
+	ret = isp_find_firmware_child(&window);
 	if (ret)
 		return ret;
+
+	if (verify_config_base_write) {
+		if (window.end > U32_MAX || resource_size(&window) != ISP_WINDOW_SIZE ||
+		    !IS_ALIGNED(window.start, ISP_WINDOW_SIZE))
+			return -EINVAL;
+		if (!request_mem_region(window.start, ISP_WINDOW_SIZE, KBUILD_MODNAME)) {
+			pr_err("atomisp_power_test: firmware ISP window is already claimed\n");
+			return -EBUSY;
+		}
+	}
 
 	iosf_mbi_punit_acquire();
 	ret = isp_read_power(&state);
@@ -187,7 +283,9 @@ static int __init atomisp_power_test_init(void)
 		pr_err("atomisp_power_test: power-on failed (%d)\n", ret);
 
 	if (!ret && check_config_base)
-		ret = isp_read_config_base(firmware_base);
+		ret = isp_read_config_base(window.start);
+	if (!ret && verify_config_base_write)
+		ret = isp_verify_base_write(window.start);
 
 	/* Restore the original off state even if the request timed out. */
 	restore = isp_set_power(ISP_POWER_OFF);
@@ -200,6 +298,8 @@ static int __init atomisp_power_test_init(void)
 
 release:
 	iosf_mbi_punit_release();
+	if (verify_config_base_write)
+		release_mem_region(window.start, ISP_WINDOW_SIZE);
 	return ret;
 }
 

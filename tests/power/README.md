@@ -22,3 +22,11 @@ On a Bay Trail tablet with Debian kernel `6.1.0-59-amd64`, the status initially 
 ## Interrupt follow-up
 
 A separate experimental test reached the powered-on state but returned an input/output error while checking the firmware-provided interrupt-register window. No camera interrupt was confirmed. A repeat timed out waiting for power-on acknowledgment. The controller acknowledged restoration to off in both runs. The published module remains a power-only test.
+
+## Optional powered base-address check
+
+The option `cycle=1 check_config_base=1` adds one sideband configuration read after the power controller confirms the on state. The test compares the result with the memory range declared by firmware, then restores the off state whether the check succeeds or fails. It avoids accessing the processor's memory window or enabling interrupts.
+
+On the test Bay Trail tablet, the power controller acknowledged on, the configuration register returned a zero base, and the controller acknowledged restoration to off. This test did not establish a usable register mapping. The presence of a firmware resource and an acknowledged power transition do not establish that the address is programmed in the processor's configuration registers.
+
+The power and sideband sequence was checked against the [HP camera driver package](https://ftp.hp.com/pub/softpaq/sp72501-73000/sp72640.html).

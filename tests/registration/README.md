@@ -38,3 +38,20 @@ sudo rmmod atomisp_acpi_probe
 A result of `0` means the kernel read the file. A result of `-2` means the file was missing. Both results and the diagnostic driver binding were verified on a Bay Trail tablet with Debian kernel `6.1.0-59-amd64`, before and after temporarily providing the file. The diagnostic releases the file after the request. It does not validate the firmware format, upload firmware to the image processor, or initialise the sensor.
 
 [Linux 7.2 AtomISP](https://github.com/torvalds/linux/blob/v7.2/drivers/staging/media/atomisp/pci/atomisp_v4l2.c) uses Peripheral Component Interconnect (PCI) configuration registers for hardware setup, interrupts, and power transitions. A platform-device port needs equivalents for those operations. The isolated test does not provide them.
+
+## Optional sideband base-address check
+
+For a Bay Trail `0f38` processor presented under the graphics device, the test can issue one Intel sideband configuration read of the base-address register and compare it with the firmware-described memory range:
+
+```sh
+sudo insmod ./atomisp_acpi_probe.ko check_config_base=1
+sudo dmesg | grep 'AtomISP sideband base' | tail -n 1
+# If insertion succeeded:
+sudo rmmod atomisp_acpi_probe
+```
+
+This mode does not request a power transition, map the camera register window, install a platform device, or configure interrupts. It is separate from the firmware file test.
+
+On a Bay Trail tablet using Debian kernel `6.1.0-59-amd64`, the read returned no usable base value in the normal idle configuration. Module insertion exited with `ENODATA`. This does not distinguish an inaccessible register from a base that is unset or unavailable while the processor is off. The normal registration test still passed afterward.
+
+The sideband check was informed by offline analysis of the [HP camera driver package](https://ftp.hp.com/pub/softpaq/sp72501-73000/sp72640.html).

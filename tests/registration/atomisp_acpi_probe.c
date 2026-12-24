@@ -6,9 +6,12 @@
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 
+#include <asm/iosf_mbi.h>
+
 #define BAY_TRAIL_GRAPHICS_ID 0x0f31
 #define BAY_TRAIL_ISP_ID 0x0f38
 #define BAY_TRAIL_ISP_ALT_ID 0x0f39
+#define BAY_TRAIL_ISP_CONFIG_PORT 0x1c
 
 struct atomisp_probe_data {
 	resource_size_t mmio_start;
@@ -17,6 +20,10 @@ struct atomisp_probe_data {
 
 static struct platform_device *probe_device;
 static bool check_firmware;
+static bool check_config_base;
+
+module_param(check_config_base, bool, 0400);
+MODULE_PARM_DESC(check_config_base, "Read the Bay Trail ISP base once through sideband");
 static int firmware_result = -EINPROGRESS;
 
 module_param(check_firmware, bool, 0444);
@@ -45,6 +52,34 @@ static struct platform_driver atomisp_test_firmware_driver = {
 		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 	},
 };
+
+static int atomisp_check_config_base(struct device *device, resource_size_t firmware_base)
+{
+	u32 config_value;
+	int ret;
+
+	if (!iosf_mbi_available())
+		return -EOPNOTSUPP;
+
+	ret = iosf_mbi_read(BAY_TRAIL_ISP_CONFIG_PORT, MBI_REG_READ,
+			    PCI_BASE_ADDRESS_0, &config_value);
+	if (ret)
+		return dev_err_probe(device, ret, "AtomISP sideband base read failed\n");
+
+	if (config_value == U32_MAX || !(config_value & PCI_BASE_ADDRESS_MEM_MASK)) {
+		dev_info(device, "AtomISP sideband base unavailable in the current power state\n");
+		return -ENODATA;
+	}
+
+	if (config_value & (PCI_BASE_ADDRESS_SPACE_IO | PCI_BASE_ADDRESS_MEM_TYPE_MASK))
+		return dev_err_probe(device, -EINVAL, "unexpected AtomISP sideband base type\n");
+
+	if ((config_value & PCI_BASE_ADDRESS_MEM_MASK) != firmware_base)
+		return dev_err_probe(device, -ERANGE, "AtomISP sideband base differs from firmware\n");
+
+	dev_info(device, "AtomISP sideband base matches the firmware resource\n");
+	return 0;
+}
 
 static int __init atomisp_acpi_probe_init(void)
 {
@@ -102,6 +137,16 @@ static int __init atomisp_acpi_probe_init(void)
 	 * Keep the firmware range as metadata. The probe must not reserve,
 	 * map, or touch it, or bind to a production capture driver.
 	 */
+	if (check_config_base) {
+		if (check_firmware)
+			ret = -EINVAL;
+		else if (address != BAY_TRAIL_ISP_ID)
+			ret = -ENODEV;
+		else
+			ret = atomisp_check_config_base(&graphics->dev, data.mmio_start);
+		goto put_graphics;
+	}
+
 	if (check_firmware) {
 		ret = platform_driver_register(&atomisp_test_firmware_driver);
 		if (ret)
@@ -125,6 +170,9 @@ put_graphics:
 
 static void __exit atomisp_acpi_probe_exit(void)
 {
+	if (check_config_base)
+		return;
+
 	platform_device_unregister(probe_device);
 	if (check_firmware)
 		platform_driver_unregister(&atomisp_test_firmware_driver);

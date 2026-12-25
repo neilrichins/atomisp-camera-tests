@@ -1,0 +1,104 @@
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -32,6 +32,7 @@
+ #include <linux/module.h>
+ #include <linux/oom.h>
+ #include <linux/pci.h>
++#include <linux/platform_device.h>
+ #include <linux/pm.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/pnp.h>
+@@ -868,6 +869,67 @@
+ MODULE_PARM_DESC(atomisp_pm_claim,
+ 		 "Claim an idle Bay Trail AtomISP without powering it up");
+ 
++static bool atomisp_pm_trial;
++module_param_named(atomisp_pm_trial, atomisp_pm_trial, bool, 0400);
++MODULE_PARM_DESC(atomisp_pm_trial, "Enable supervised AtomISP power controls");
++
++static ssize_t atomisp_pm_transition_store(struct device *device,
++					   struct device_attribute *attribute,
++					   const char *buffer, size_t count)
++{
++	struct drm_i915_private *i915 = dev_get_drvdata(device);
++	struct atomisp_byt_pm *pm = i915->atomisp_pm;
++	const char *operation;
++	int ret;
++
++	if (sysfs_streq(buffer, "start")) {
++		operation = "start";
++		ret = atomisp_byt_pm_start(pm);
++	} else if (sysfs_streq(buffer, "suspend")) {
++		operation = "suspend";
++		ret = atomisp_byt_pm_suspend(pm);
++	} else if (sysfs_streq(buffer, "resume")) {
++		operation = "resume";
++		ret = atomisp_byt_pm_resume(pm);
++	} else {
++		return -EINVAL;
++	}
++
++	if (ret) {
++		drm_warn(&i915->drm, "AtomISP power trial %s failed (%d)\n", operation, ret);
++		return ret;
++	}
++
++	drm_info(&i915->drm, "AtomISP power trial %s verified\n", operation);
++	return count;
++}
++static DEVICE_ATTR_WO(atomisp_pm_transition);
++
++static void i915_atomisp_pm_add_trial(struct drm_i915_private *i915,
++				     struct pci_dev *pdev)
++{
++	struct platform_device *child;
++	int ret;
++
++	child = platform_device_register_data(&pdev->dev, "atomisp-byt-power-trial",
++					      PLATFORM_DEVID_NONE, NULL, 0);
++	if (IS_ERR(child)) {
++		ret = PTR_ERR(child);
++		goto report;
++	}
++	ret = atomisp_byt_pm_attach(i915->atomisp_pm, child);
++	if (ret)
++		goto unregister;
++	ret = device_create_file(&pdev->dev, &dev_attr_atomisp_pm_transition);
++	if (!ret)
++		return;
++	atomisp_byt_pm_detach(i915->atomisp_pm, child);
++unregister:
++	platform_device_unregister(child);
++report:
++	drm_warn(&i915->drm, "AtomISP power trial unavailable (%d)\n", ret);
++}
++
+ static void i915_atomisp_pm_probe(struct drm_i915_private *i915, struct pci_dev *pdev)
+ {
+ 	struct atomisp_byt_pm *pm;
+@@ -889,6 +951,8 @@
+ 
+ 	i915->atomisp_pm = pm;
+ 	drm_info(&i915->drm, "AtomISP ownership claimed with processor off\n");
++	if (atomisp_pm_trial)
++		i915_atomisp_pm_add_trial(i915, pdev);
+ }
+ 
+ static void i915_atomisp_pm_remove(struct drm_i915_private *i915)
+@@ -899,6 +963,16 @@
+ 	if (!pm)
+ 		return;
+ 
++	if (pm->child) {
++		struct platform_device *child = pm->child;
++
++		device_remove_file(&pm->graphics->dev, &dev_attr_atomisp_pm_transition);
++		ret = atomisp_byt_pm_detach(pm, child);
++		if (ret)
++			drm_warn(&i915->drm, "AtomISP power trial detach failed (%d)\n", ret);
++		platform_device_unregister(child);
++	}
++
+ 	ret = atomisp_byt_pm_handoff(pm);
+ 	if (ret) {
+ 		/* Preserve the context rather than free memory held by the backend. */

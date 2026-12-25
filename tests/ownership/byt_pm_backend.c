@@ -288,8 +288,15 @@ static int transition(struct atomisp_byt_pm *pm, enum atomisp_power_state expect
 	int result = -EBUSY;
 
 	mutex_lock(&owner_lock);
-	if (owner == pm && pm->child && pm->model.state == expected)
+	if (owner == pm && pm->child && pm->model.state == expected) {
 		result = transition_locked(pm, expected_power, operation);
+		if (!result && expected == ATOMISP_ACTIVE)
+			pci_info(pm->graphics, "AtomISP CSI suspend verified, saved port mask %#x\n",
+				 pm->model.saved_port_bits);
+		if (!result && expected == ATOMISP_SUSPENDED)
+			pci_info(pm->graphics, "AtomISP CSI resume verified, restored port mask %#x\n",
+				 pm->model.saved_port_bits);
+	}
 	mutex_unlock(&owner_lock);
 	return result;
 }
@@ -365,6 +372,11 @@ int atomisp_byt_pm_confirm_fault_off(struct atomisp_byt_pm *pm)
 
 #ifdef ATOMISP_PM_I915_INTEGRATION
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_claim);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_attach);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_detach);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_start);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_suspend);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_resume);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_handoff);
 #else
 /* The standalone build check has no runtime owner. */

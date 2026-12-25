@@ -26,9 +26,15 @@ The patched `i915.ko` depends on `atomisp_byt_pm_owner.ko`. Include both modules
 
 - [Graphics patch](i915-ownership.patch) calls the ownership backend after successful graphics probe and hands ownership back during removal.
 - [Ownership backend](byt_pm_backend.c) checks firmware identity and the power controller state and reserves the window. Its separate lifetime allows future graphics removal to retain camera-port settings.
-- [Power model](power_model.c) and [userspace tests](power_model_test.c) cover startup, suspend, resume and fault handling with a simulated device. These power-changing paths are outside the verified graphics trial and the patch does not expose them at runtime.
+- [Power model](power_model.c) and [userspace tests](power_model_test.c) cover startup, suspend, resume and fault handling with a simulated device. The ownership patch by itself does not expose the power-changing paths.
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -pedantic power_model.c power_model_test.c -o /tmp/atomisp-pm-test
 /tmp/atomisp-pm-test
 ```
+
+## Supervised power trial
+
+The [power-trial patch](i915-power-trial.patch) applies after the ownership patch. Build both modules again with the same commands. On a dedicated test boot, enable `i915.atomisp_pm_claim=1` and `i915.atomisp_pm_trial=1`. The latter exposes a root-only `atomisp_pm_transition` attribute on the graphics device. It accepts `start`, `suspend`, and `resume`. Verify system responsiveness between operations and capture the kernel log on a second machine. Check that the saved and restored camera-port masks match. The power trial does not enable interrupts, change the reset-mode register, or access the camera register window.
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, a supervised start, suspend, resume, and final suspend completed successfully. The three Camera Serial Interface (CSI) ports were disabled before power-off, and resume verified the original port-disable mask of `0x0`. The tablet responded over Ethernet throughout a 45-second observation after each shutdown. Earlier tests lacked the port-disable step and used a different timing and access sequence, so this trial does not isolate a cause for the earlier hang. Camera capture remains untested.

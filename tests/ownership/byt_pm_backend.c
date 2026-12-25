@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <linux/acpi.h>
+#include <linux/delay.h>
+#include <linux/dmi.h>
+#include <linux/iopoll.h>
+#include <linux/ioport.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/pci.h>
+#include <linux/platform_device.h>
+#include <linux/sizes.h>
+
+#include <asm/iosf_mbi.h>
+
+#include "byt_pm_backend.h"
+
+#define BYT_GRAPHICS_ID 0x0f31
+#define BYT_ISP_ID 0x0f38
+#define BYT_ISP_ALT_ID 0x0f39
+#define BYT_ISP_CONFIG_PORT 0x1c
+#define BYT_ISP_CSI_CONTROL 0xe8
+#define BYT_PMC_ISP_POWER 0x39
+#define BYT_ISP_POWER_MASK 0x3
+#define BYT_ISP_STATUS_SHIFT 24
+#define BYT_ISP_DISABLED BIT(26)
+#define BYT_ISP_POWER_ON 0
+#define BYT_ISP_POWER_OFF 3
+
+static DEFINE_MUTEX(owner_lock);
+static struct atomisp_byt_pm *owner;
+static struct {
+	struct resource *window;
+	struct atomisp_power_handoff state;
+	int domain;
+	u8 bus, devfn;
+} saved_owner;
+
+static int read_power(u32 *state)
+{
+	return iosf_mbi_read(BT_MBI_UNIT_PMC, MBI_REG_READ, BYT_PMC_ISP_POWER, state);
+}
+
+static bool power_matches(u32 state, u32 desired)
+{
+	return !(state & BYT_ISP_DISABLED) &&
+	       (state & BYT_ISP_POWER_MASK) == desired &&
+	       ((state >> BYT_ISP_STATUS_SHIFT) & BYT_ISP_POWER_MASK) == desired;
+}
+
+static int byt_read_csi(void *context, atomisp_reg_t *value)
+{
+	return iosf_mbi_read(BYT_ISP_CONFIG_PORT, MBI_REG_READ, BYT_ISP_CSI_CONTROL,
+			     value);
+}
+
+static int byt_write_csi(void *context, atomisp_reg_t value)
+{
+	return iosf_mbi_write(BYT_ISP_CONFIG_PORT, MBI_REG_WRITE, BYT_ISP_CSI_CONTROL,
+			      value);
+}
+
+static int byt_check_identity(void *context)
+{
+	u32 identity;
+	int result;
+
+	result = iosf_mbi_read(BYT_ISP_CONFIG_PORT, MBI_REG_READ, PCI_VENDOR_ID,
+			       &identity);
+	if (result)
+		return result;
+	return identity == ((BYT_ISP_ID << 16) | PCI_VENDOR_ID_INTEL) ? 0 : -ENODEV;
+}
+
+static int byt_set_power(void *context, bool on)
+{
+	u32 desired = on ? BYT_ISP_POWER_ON : BYT_ISP_POWER_OFF;
+	u32 state;
+	int result, read_result;
+
+	result = iosf_mbi_modify(BT_MBI_UNIT_PMC, MBI_REG_READ, BYT_PMC_ISP_POWER,
+				 desired, BYT_ISP_POWER_MASK);
+	if (result)
+		return result;
+	/* Only poll the PMC while the ISP configuration port may be gated. */
+	result = read_poll_timeout(read_power, read_result,
+				   read_result || power_matches(state, desired),
+				   1000, 50000, false, &state);
+	return read_result ? read_result : result;
+}
+
+static const struct atomisp_power_ops byt_power_ops = {
+	.check_identity = byt_check_identity,
+	.read_csi = byt_read_csi,
+	.write_csi = byt_write_csi,
+	.set_power = byt_set_power,
+};
+
+static int find_firmware_window(struct pci_dev *graphics, struct resource *window)
+{
+	struct pci_dev *discrete_isp;
+	struct acpi_device *device;
+	struct resource_entry *entry;
+	LIST_HEAD(resources);
+	unsigned long long adr, status;
+	acpi_handle child;
+	int result;
+
+	if (!dmi_match(DMI_BOARD_NAME, "815D") ||
+	    graphics->vendor != PCI_VENDOR_ID_INTEL ||
+	    graphics->device != BYT_GRAPHICS_ID || !ACPI_HANDLE(&graphics->dev))
+		return -ENODEV;
+
+	discrete_isp = pci_get_device(PCI_VENDOR_ID_INTEL, BYT_ISP_ID, NULL);
+	if (!discrete_isp)
+		discrete_isp = pci_get_device(PCI_VENDOR_ID_INTEL, BYT_ISP_ALT_ID, NULL);
+	if (discrete_isp) {
+		pci_dev_put(discrete_isp);
+		return -ENODEV;
+	}
+
+	if (ACPI_FAILURE(acpi_get_handle(ACPI_HANDLE(&graphics->dev), "ISP0", &child)) ||
+	    ACPI_FAILURE(acpi_evaluate_integer(child, "_ADR", NULL, &adr)) ||
+	    adr != BYT_ISP_ID ||
+	    ACPI_FAILURE(acpi_evaluate_integer(child, "_STA", NULL, &status)) ||
+	    !(status & ACPI_STA_DEVICE_PRESENT))
+		return -ENODEV;
+
+	device = acpi_fetch_acpi_dev(child);
+	if (!device)
+		return -ENODEV;
+	result = acpi_dev_get_resources(device, &resources, NULL, NULL);
+	if (result < 0)
+		return result;
+
+	result = -ENXIO;
+	resource_list_for_each_entry(entry, &resources) {
+		if (resource_type(entry->res) != IORESOURCE_MEM)
+			continue;
+		if (!result || !entry->res->start || entry->res->end < entry->res->start ||
+		    entry->res->end > U32_MAX || resource_size(entry->res) != SZ_4M ||
+		    !IS_ALIGNED(entry->res->start, SZ_4M)) {
+			result = -EINVAL;
+			break;
+		}
+		window->start = entry->res->start;
+		window->end = entry->res->end;
+		result = 0;
+	}
+	acpi_dev_free_resource_list(&resources);
+	return result;
+}
+
+int atomisp_byt_pm_claim(struct atomisp_byt_pm *pm, struct pci_dev *graphics)
+{
+	struct atomisp_power_model model = {
+		.ops = &byt_power_ops,
+		.state = ATOMISP_COLD,
+	};
+	struct resource window = {};
+	u32 state;
+	int result;
+
+	if (!iosf_mbi_available())
+		return -ENODEV;
+	result = find_firmware_window(graphics, &window);
+	if (result)
+		return result;
+
+	mutex_lock(&owner_lock);
+	result = -EBUSY;
+	if (owner)
+		goto unlock;
+	if (saved_owner.window) {
+		if (saved_owner.domain != pci_domain_nr(graphics->bus) ||
+		    saved_owner.bus != graphics->bus->number ||
+		    saved_owner.devfn != graphics->devfn ||
+		    saved_owner.window->start != window.start ||
+		    saved_owner.window->end != window.end)
+			goto unlock;
+		result = atomisp_handoff_in(&model, &saved_owner.state);
+		if (result)
+			goto unlock;
+	}
+
+	iosf_mbi_punit_acquire();
+	result = read_power(&state);
+	if (!result && !power_matches(state, BYT_ISP_POWER_OFF)) {
+		if (saved_owner.window)
+			saved_owner.state.state = ATOMISP_FAULT;
+		result = -EBUSY;
+	}
+	iosf_mbi_punit_release();
+	if (result)
+		goto unlock;
+
+	if (saved_owner.window) {
+		pm->window = saved_owner.window;
+		saved_owner.window = NULL;
+	} else {
+		/* Keep the backend alive while a claim or handoff exists. */
+		if (!try_module_get(THIS_MODULE)) {
+			result = -ENODEV;
+			goto unlock;
+		}
+		pm->window = request_mem_region(window.start, resource_size(&window),
+						"atomisp-byt-pm");
+		if (!pm->window) {
+			module_put(THIS_MODULE);
+			result = -EBUSY;
+			goto unlock;
+		}
+	}
+	pm->graphics = pci_dev_get(graphics);
+	pm->child = NULL;
+	model.context = pm;
+	pm->model = model;
+	owner = pm;
+unlock:
+	mutex_unlock(&owner_lock);
+	return result;
+}
+
+int atomisp_byt_pm_attach(struct atomisp_byt_pm *pm, struct platform_device *child)
+{
+	int result = -EBUSY;
+
+	mutex_lock(&owner_lock);
+	if (owner == pm && child->dev.parent == &pm->graphics->dev) {
+		result = atomisp_attach_child(&pm->model);
+		if (!result) {
+			get_device(&child->dev);
+			pm->child = child;
+		}
+	}
+	mutex_unlock(&owner_lock);
+	return result;
+}
+
+static int transition_locked(struct atomisp_byt_pm *pm, u32 expected_power,
+			     int (*operation)(struct atomisp_power_model *))
+{
+	u32 state;
+	int result;
+
+	iosf_mbi_punit_acquire();
+	result = read_power(&state);
+	if (!result && !power_matches(state, expected_power)) {
+		pm->model.state = ATOMISP_FAULT;
+		result = -EIO;
+	}
+	if (!result)
+		result = operation(&pm->model);
+	iosf_mbi_punit_release();
+	return result;
+}
+
+int atomisp_byt_pm_detach(struct atomisp_byt_pm *pm, struct platform_device *child)
+{
+	int result = -ENODEV;
+	bool detached = false;
+
+	mutex_lock(&owner_lock);
+	if (owner != pm || pm->child != child)
+		goto unlock;
+	if (pm->model.state == ATOMISP_ACTIVE) {
+		result = transition_locked(pm, BYT_ISP_POWER_ON, atomisp_detach_child);
+		if (result && pm->model.child_attached) {
+			/* A failed preflight still has to let the child detach. */
+			pm->model.state = ATOMISP_FAULT;
+			atomisp_detach_child(&pm->model);
+		}
+	} else {
+		result = atomisp_detach_child(&pm->model);
+	}
+	pm->child = NULL;
+	detached = true;
+unlock:
+	mutex_unlock(&owner_lock);
+	if (detached)
+		put_device(&child->dev);
+	return result;
+}
+
+static int transition(struct atomisp_byt_pm *pm, enum atomisp_power_state expected,
+		      int (*operation)(struct atomisp_power_model *))
+{
+	u32 expected_power = expected == ATOMISP_ACTIVE ? BYT_ISP_POWER_ON : BYT_ISP_POWER_OFF;
+	int result = -EBUSY;
+
+	mutex_lock(&owner_lock);
+	if (owner == pm && pm->child && pm->model.state == expected)
+		result = transition_locked(pm, expected_power, operation);
+	mutex_unlock(&owner_lock);
+	return result;
+}
+
+int atomisp_byt_pm_start(struct atomisp_byt_pm *pm)
+{
+	return transition(pm, ATOMISP_COLD, atomisp_start);
+}
+
+int atomisp_byt_pm_suspend(struct atomisp_byt_pm *pm)
+{
+	return transition(pm, ATOMISP_ACTIVE, atomisp_suspend);
+}
+
+int atomisp_byt_pm_resume(struct atomisp_byt_pm *pm)
+{
+	return transition(pm, ATOMISP_SUSPENDED, atomisp_resume);
+}
+
+int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm)
+{
+	struct atomisp_power_handoff saved;
+	struct pci_dev *graphics = NULL;
+	bool release_backend = false;
+	int result = -ENODEV;
+
+	mutex_lock(&owner_lock);
+	if (owner != pm)
+		goto unlock;
+	result = atomisp_handoff_out(&pm->model, &saved);
+	if (result)
+		goto unlock;
+	graphics = pm->graphics;
+	if (saved.state == ATOMISP_COLD) {
+		release_mem_region(pm->window->start, resource_size(pm->window));
+		release_backend = true;
+	} else {
+		saved_owner.window = pm->window;
+		saved_owner.state = saved;
+		saved_owner.domain = pci_domain_nr(graphics->bus);
+		saved_owner.bus = graphics->bus->number;
+		saved_owner.devfn = graphics->devfn;
+		if (saved.state == ATOMISP_FAULT)
+			pci_warn(graphics, "AtomISP fault retained across graphics removal\n");
+	}
+	pm->window = NULL;
+	pm->graphics = NULL;
+	owner = NULL;
+unlock:
+	mutex_unlock(&owner_lock);
+	pci_dev_put(graphics);
+	if (release_backend)
+		module_put(THIS_MODULE);
+	return result;
+}
+
+int atomisp_byt_pm_confirm_fault_off(struct atomisp_byt_pm *pm)
+{
+	u32 state;
+	int result = -EBUSY;
+
+	mutex_lock(&owner_lock);
+	if (owner == pm && pm->model.state == ATOMISP_FAULT) {
+		iosf_mbi_punit_acquire();
+		result = read_power(&state);
+		iosf_mbi_punit_release();
+		if (!result && !power_matches(state, BYT_ISP_POWER_OFF))
+			result = -EAGAIN;
+	}
+	mutex_unlock(&owner_lock);
+	return result;
+}
+
+#ifdef ATOMISP_PM_I915_INTEGRATION
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_claim);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_handoff);
+#else
+/* The standalone build check has no runtime owner. */
+static int __init atomisp_pm_buildcheck_init(void)
+{
+	return -EOPNOTSUPP;
+}
+module_init(atomisp_pm_buildcheck_init);
+#endif
+MODULE_DESCRIPTION("Bay Trail AtomISP power ownership backend");
+MODULE_LICENSE("GPL");

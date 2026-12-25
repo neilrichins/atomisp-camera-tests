@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m := atomisp_pm_buildcheck.o
+atomisp_pm_buildcheck-y := power_model.o byt_pm_backend.o

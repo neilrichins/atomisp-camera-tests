@@ -1,0 +1,106 @@
+--- a/drivers/gpu/drm/i915/Makefile
++++ b/drivers/gpu/drm/i915/Makefile
+@@ -344,7 +344,9 @@
+ 	intel_gvt_mmio_table.o
+ include $(src)/gvt/Makefile
+ 
+-obj-$(CONFIG_DRM_I915) += i915.o
++obj-$(CONFIG_DRM_I915) += i915.o atomisp_byt_pm_owner.o
++atomisp_byt_pm_owner-y := power_model.o byt_pm_backend.o
++CFLAGS_byt_pm_backend.o += -DATOMISP_PM_I915_INTEGRATION
+ obj-$(CONFIG_DRM_I915_GVT_KVMGT) += kvmgt.o
+ 
+ # header test
+--- a/drivers/gpu/drm/i915/i915_drv.h
++++ b/drivers/gpu/drm/i915/i915_drv.h
+@@ -193,7 +193,10 @@
+ 	struct ida mock_region_instances;
+ };
+ 
++struct atomisp_byt_pm;
++
+ struct drm_i915_private {
++	struct atomisp_byt_pm *atomisp_pm;
+ 	struct drm_device drm;
+ 
+ 	struct intel_display display;
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -77,6 +77,7 @@
+ 
+ #include "i915_file_private.h"
+ #include "i915_debugfs.h"
++#include "byt_pm_backend.h"
+ #include "i915_driver.h"
+ #include "i915_drm_client.h"
+ #include "i915_drv.h"
+@@ -862,6 +863,53 @@
+ 	return i915;
+ }
+ 
++static bool atomisp_pm_claim;
++module_param_named(atomisp_pm_claim, atomisp_pm_claim, bool, 0400);
++MODULE_PARM_DESC(atomisp_pm_claim,
++		 "Claim an idle Bay Trail AtomISP without powering it up");
++
++static void i915_atomisp_pm_probe(struct drm_i915_private *i915, struct pci_dev *pdev)
++{
++	struct atomisp_byt_pm *pm;
++	int ret;
++
++	if (!atomisp_pm_claim || !IS_VALLEYVIEW(i915))
++		return;
++
++	pm = kzalloc(sizeof(*pm), GFP_KERNEL);
++	if (!pm)
++		return;
++
++	ret = atomisp_byt_pm_claim(pm, pdev);
++	if (ret) {
++		drm_dbg(&i915->drm, "AtomISP ownership claim unavailable (%d)\n", ret);
++		kfree(pm);
++		return;
++	}
++
++	i915->atomisp_pm = pm;
++	drm_info(&i915->drm, "AtomISP ownership claimed with processor off\n");
++}
++
++static void i915_atomisp_pm_remove(struct drm_i915_private *i915)
++{
++	struct atomisp_byt_pm *pm = i915->atomisp_pm;
++	int ret;
++
++	if (!pm)
++		return;
++
++	ret = atomisp_byt_pm_handoff(pm);
++	if (ret) {
++		/* Preserve the context rather than free memory held by the backend. */
++		drm_warn(&i915->drm, "AtomISP ownership handoff failed (%d)\n", ret);
++		return;
++	}
++	i915->atomisp_pm = NULL;
++	kfree(pm);
++	drm_info(&i915->drm, "AtomISP ownership released\n");
++}
++
+ /**
+  * i915_driver_probe - setup chip and create an initial config
+  * @pdev: PCI device
+@@ -937,6 +985,7 @@
+ 	i915_welcome_messages(i915);
+ 
+ 	i915->do_release = true;
++	i915_atomisp_pm_probe(i915, pdev);
+ 
+ 	return 0;
+ 
+@@ -978,6 +1027,7 @@
+ 
+ 	wakeref = intel_runtime_pm_get(&i915->runtime_pm);
+ 
++	i915_atomisp_pm_remove(i915);
+ 	i915_driver_unregister(i915);
+ 
+ 	/* Flush any external code that still may be under the RCU lock */

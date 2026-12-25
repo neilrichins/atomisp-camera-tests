@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef ATOMISP_BYT_PM_BACKEND_H
+#define ATOMISP_BYT_PM_BACKEND_H
+
+#include "power_model.h"
+
+struct platform_device;
+struct pci_dev;
+struct resource;
+
+struct atomisp_byt_pm {
+	struct resource *window;
+	struct pci_dev *graphics;
+	struct platform_device *child;
+	struct atomisp_power_model model;
+};
+
+/*
+ * The graphics driver owns the context across child lifetimes. The backend
+ * holds the reservation and any saved state across graphics owner lifetimes.
+ * The caller must quiesce the child before detaching it and hand off before
+ * freeing its context. Other direct sideband diagnostics must stay unloaded.
+ */
+int atomisp_byt_pm_claim(struct atomisp_byt_pm *pm, struct pci_dev *graphics);
+int atomisp_byt_pm_attach(struct atomisp_byt_pm *pm, struct platform_device *child);
+/* Detaches even on shutdown error. The parent keeps its context in that case. */
+int atomisp_byt_pm_detach(struct atomisp_byt_pm *pm, struct platform_device *child);
+int atomisp_byt_pm_start(struct atomisp_byt_pm *pm);
+int atomisp_byt_pm_suspend(struct atomisp_byt_pm *pm);
+int atomisp_byt_pm_resume(struct atomisp_byt_pm *pm);
+/* Call after child detach. Started state moves into the independent backend. */
+int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm);
+int atomisp_byt_pm_confirm_fault_off(struct atomisp_byt_pm *pm);
+
+#endif

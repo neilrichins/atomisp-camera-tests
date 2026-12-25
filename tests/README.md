@@ -11,3 +11,5 @@ The [sensor identification test](sensor/README.md) checks whether an MT9M114 sen
 The [interrupt tests](interrupt/README.md) check isolated software dispatch and observe the stock graphics driver's interrupt registers without changing device registers.
 
 The [power-controller test](power/README.md) checks and optionally cycles an idle Bay Trail AtomISP through its power controller.
+
+The [graphics ownership trial](ownership/README.md) verifies that the patched graphics driver can claim, release, and reclaim the camera processor's register window while the processor stays off.

@@ -59,3 +59,9 @@ Run the window transaction and rollback tests from this directory:
 cc -std=c11 -Wall -Wextra -Werror -pedantic window_probe.c window_probe_test.c -o /tmp/atomisp-window-test
 /tmp/atomisp-window-test
 ```
+
+## Scalar processor data-memory read
+
+Apply the [firmware-state patch](i915-firmware-state-trial.patch) after the register-window patch and rebuild both modules. On the supervised test boot, issue `read-fw-state` once after an acknowledged `start`. The start operation powers the imaging unit. The read uses the same temporary window and requires the scalar processor status at `0x10000` to equal the documented reset value of `0x000000a0`. It then reads a single 32-bit word at window offset `0x3062ac`, the software-state location identified by the [firmware metadata check](../firmware/README.md).
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the scalar processor reported the reset value and the data-memory read returned `0x00288011`. The transaction restored PCI Command and the base address. The data word was read before firmware initialization, so it only establishes that the address responded. [Intel scalar processor control register and data-memory map](https://www.intel.com/content/dam/www/public/us/en/documents/datasheets/atom-z36xxx-z37xxx-datasheet-vol-2-329518.pdf#page=840)

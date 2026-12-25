@@ -1,0 +1,12 @@
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -894,6 +894,9 @@
+ 	} else if (sysfs_streq(buffer, "read-status")) {
+ 		operation = "read-status";
+ 		ret = atomisp_byt_pm_read_status(pm);
++	} else if (sysfs_streq(buffer, "read-fw-state")) {
++		operation = "read-fw-state";
++		ret = atomisp_byt_pm_read_fw_state(pm);
+ 	} else {
+ 		return -EINVAL;
+ 	}

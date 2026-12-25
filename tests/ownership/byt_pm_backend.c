@@ -29,6 +29,11 @@
 #define BYT_ISP_POWER_OFF 3
 #define BYT_IUNIT_CONTROL 0xfc
 #define BYT_ISP_STATUS_OFFSET 0x20000
+#define BYT_SCP_STATUS_OFFSET 0x10000
+#define BYT_SCP_STATUS_RESET 0x000000a0
+#define BYT_SCP_DMEM_BASE 0x300000
+/* Software state in the validated shisp_2400b0_v21.bin release. */
+#define BYT_SCP_FW_STATE_OFFSET (BYT_SCP_DMEM_BASE + 0x62ac)
 
 static DEFINE_MUTEX(owner_lock);
 static struct atomisp_byt_pm *owner;
@@ -330,26 +335,59 @@ static int byt_write_config(void *context, unsigned int offset, atomisp_reg_t va
 	return iosf_mbi_write(BYT_ISP_CONFIG_PORT, MBI_REG_WRITE, offset, value);
 }
 
+static int byt_read_window_word(struct atomisp_byt_pm *pm, u32 offset, u32 *value)
+{
+	void __iomem *word;
+
+	word = ioremap(pm->window->start + offset, sizeof(*value));
+	if (!word)
+		return -ENOMEM;
+	pci_info(pm->graphics, "AtomISP reading one word at window offset %#x\n", offset);
+	*value = readl(word);
+	iounmap(word);
+	return *value == U32_MAX ? -ENODATA : 0;
+}
+
 static int byt_read_status_word(void *context, atomisp_reg_t *value)
 {
 	struct atomisp_byt_pm *pm = context;
-	void __iomem *word;
+	int ret;
 
-	word = ioremap(pm->window->start + BYT_ISP_STATUS_OFFSET, sizeof(*value));
-	if (!word)
-		return -ENOMEM;
-	pci_info(pm->graphics, "AtomISP reading one ISP status register at offset %#x\n",
-		 BYT_ISP_STATUS_OFFSET);
-	*value = readl(word);
-	iounmap(word);
-	pci_info(pm->graphics, "AtomISP status read returned %#010x\n", *value);
-	return *value == U32_MAX ? -ENODATA : 0;
+	ret = byt_read_window_word(pm, BYT_ISP_STATUS_OFFSET, value);
+	if (!ret)
+		pci_info(pm->graphics, "AtomISP status read returned %#010x\n", *value);
+	return ret;
+}
+
+static int byt_read_fw_state_word(void *context, atomisp_reg_t *value)
+{
+	struct atomisp_byt_pm *pm = context;
+	u32 status;
+	int ret;
+
+	ret = byt_read_window_word(pm, BYT_SCP_STATUS_OFFSET, &status);
+	if (ret)
+		return ret;
+	pci_info(pm->graphics, "AtomISP scalar processor status %#010x\n", status);
+	/* Only proceed from the documented reset value, with RUN and START clear. */
+	if (status != BYT_SCP_STATUS_RESET)
+		return -EBUSY;
+	ret = byt_read_window_word(pm, BYT_SCP_FW_STATE_OFFSET, value);
+	if (!ret)
+		pci_info(pm->graphics, "AtomISP firmware state read returned %#010x\n", *value);
+	return ret;
 }
 
 static const struct atomisp_window_ops byt_window_ops = {
 	.read_config = byt_read_config,
 	.write_config = byt_write_config,
 	.read_status = byt_read_status_word,
+};
+
+static const struct atomisp_window_ops byt_fw_state_ops = {
+	.read_config = byt_read_config,
+	.write_config = byt_write_config,
+	.read_status = byt_read_fw_state_word,
 };
 
 int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm)
@@ -389,7 +427,8 @@ unlock:
 	return result;
 }
 
-int atomisp_byt_pm_read_status(struct atomisp_byt_pm *pm)
+static int byt_probe_window(struct atomisp_byt_pm *pm,
+			    const struct atomisp_window_ops *ops)
 {
 	u32 power, control, status;
 	bool restore_failed;
@@ -417,7 +456,7 @@ int atomisp_byt_pm_read_status(struct atomisp_byt_pm *pm)
 		}
 	}
 	if (!result) {
-		result = atomisp_probe_window(&byt_window_ops, pm, pm->window->start,
+		result = atomisp_probe_window(ops, pm, pm->window->start,
 					      &status, &restore_failed);
 		if (restore_failed) {
 			pm->model.state = ATOMISP_FAULT;
@@ -431,6 +470,16 @@ int atomisp_byt_pm_read_status(struct atomisp_byt_pm *pm)
 unlock:
 	mutex_unlock(&owner_lock);
 	return result;
+}
+
+int atomisp_byt_pm_read_status(struct atomisp_byt_pm *pm)
+{
+	return byt_probe_window(pm, &byt_window_ops);
+}
+
+int atomisp_byt_pm_read_fw_state(struct atomisp_byt_pm *pm)
+{
+	return byt_probe_window(pm, &byt_fw_state_ops);
 }
 
 int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm)
@@ -495,6 +544,7 @@ EXPORT_SYMBOL_GPL(atomisp_byt_pm_start);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_suspend);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_resume);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_status);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_fw_state);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_inspect_config);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_handoff);
 #else

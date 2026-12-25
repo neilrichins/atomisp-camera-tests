@@ -6,7 +6,7 @@
  
 -obj-$(CONFIG_DRM_I915) += i915.o
 +obj-$(CONFIG_DRM_I915) += i915.o atomisp_byt_pm_owner.o
-+atomisp_byt_pm_owner-y := power_model.o byt_pm_backend.o
++atomisp_byt_pm_owner-y := power_model.o byt_pm_backend.o window_probe.o
 +CFLAGS_byt_pm_backend.o += -DATOMISP_PM_I915_INTEGRATION
  obj-$(CONFIG_DRM_I915_GVT_KVMGT) += kvmgt.o
  

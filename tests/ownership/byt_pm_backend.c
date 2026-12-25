@@ -2,6 +2,7 @@
 #include <linux/acpi.h>
 #include <linux/delay.h>
 #include <linux/dmi.h>
+#include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
 #include <linux/module.h>
@@ -13,19 +14,21 @@
 #include <asm/iosf_mbi.h>
 
 #include "byt_pm_backend.h"
+#include "window_probe.h"
 
 #define BYT_GRAPHICS_ID 0x0f31
 #define BYT_ISP_ID 0x0f38
 #define BYT_ISP_ALT_ID 0x0f39
 #define BYT_ISP_CONFIG_PORT 0x1c
 #define BYT_ISP_CSI_CONTROL 0xe8
-#define BYT_IUNIT_CONTROL 0xfc
 #define BYT_PMC_ISP_POWER 0x39
 #define BYT_ISP_POWER_MASK 0x3
 #define BYT_ISP_STATUS_SHIFT 24
 #define BYT_ISP_DISABLED BIT(26)
 #define BYT_ISP_POWER_ON 0
 #define BYT_ISP_POWER_OFF 3
+#define BYT_IUNIT_CONTROL 0xfc
+#define BYT_ISP_STATUS_OFFSET 0x20000
 
 static DEFINE_MUTEX(owner_lock);
 static struct atomisp_byt_pm *owner;
@@ -322,6 +325,33 @@ static int byt_read_config(void *context, unsigned int offset, atomisp_reg_t *va
 	return iosf_mbi_read(BYT_ISP_CONFIG_PORT, MBI_REG_READ, offset, value);
 }
 
+static int byt_write_config(void *context, unsigned int offset, atomisp_reg_t value)
+{
+	return iosf_mbi_write(BYT_ISP_CONFIG_PORT, MBI_REG_WRITE, offset, value);
+}
+
+static int byt_read_status_word(void *context, atomisp_reg_t *value)
+{
+	struct atomisp_byt_pm *pm = context;
+	void __iomem *word;
+
+	word = ioremap(pm->window->start + BYT_ISP_STATUS_OFFSET, sizeof(*value));
+	if (!word)
+		return -ENOMEM;
+	pci_info(pm->graphics, "AtomISP reading one ISP status register at offset %#x\n",
+		 BYT_ISP_STATUS_OFFSET);
+	*value = readl(word);
+	iounmap(word);
+	pci_info(pm->graphics, "AtomISP status read returned %#010x\n", *value);
+	return *value == U32_MAX ? -ENODATA : 0;
+}
+
+static const struct atomisp_window_ops byt_window_ops = {
+	.read_config = byt_read_config,
+	.write_config = byt_write_config,
+	.read_status = byt_read_status_word,
+};
+
 int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm)
 {
 	u32 power, control, command, base;
@@ -353,6 +383,50 @@ int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm)
 	}
 	if (!result)
 		pci_info(pm->graphics, "AtomISP sideband base %#010x\n", base);
+	iosf_mbi_punit_release();
+unlock:
+	mutex_unlock(&owner_lock);
+	return result;
+}
+
+int atomisp_byt_pm_read_status(struct atomisp_byt_pm *pm)
+{
+	u32 power, control, status;
+	bool restore_failed;
+	int result = -EBUSY;
+
+	mutex_lock(&owner_lock);
+	if (owner != pm || !pm->child || pm->model.state != ATOMISP_ACTIVE)
+		goto unlock;
+	iosf_mbi_punit_acquire();
+	result = read_power(&power);
+	if (!result && !power_matches(power, BYT_ISP_POWER_ON)) {
+		pm->model.state = ATOMISP_FAULT;
+		result = -EIO;
+	}
+	if (!result) {
+		result = byt_check_identity(pm);
+		if (result)
+			pm->model.state = ATOMISP_FAULT;
+	}
+	if (!result) {
+		result = byt_read_config(pm, BYT_IUNIT_CONTROL, &control);
+		if (!result) {
+			pci_info(pm->graphics, "AtomISP IUNIT_CONTROL read %#010x\n", control);
+			result = atomisp_window_access_check(control);
+		}
+	}
+	if (!result) {
+		result = atomisp_probe_window(&byt_window_ops, pm, pm->window->start,
+					      &status, &restore_failed);
+		if (restore_failed) {
+			pm->model.state = ATOMISP_FAULT;
+			pci_err(pm->graphics, "AtomISP register-window restoration failed (%d)\n",
+				result);
+		} else if (!result || result == -ENODATA) {
+			pci_info(pm->graphics, "AtomISP Command and base address restored\n");
+		}
+	}
 	iosf_mbi_punit_release();
 unlock:
 	mutex_unlock(&owner_lock);
@@ -420,6 +494,7 @@ EXPORT_SYMBOL_GPL(atomisp_byt_pm_detach);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_start);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_suspend);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_resume);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_status);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_inspect_config);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_handoff);
 #else

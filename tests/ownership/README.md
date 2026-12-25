@@ -13,7 +13,7 @@ With matching kernel sources and headers, set `KERNEL_SOURCE` to an isolated sou
 ```sh
 patch -d "$KERNEL_SOURCE" -p1 < i915-ownership.patch
 driver="$KERNEL_SOURCE/drivers/gpu/drm/i915"
-for file in power_model.c power_model.h byt_pm_backend.c byt_pm_backend.h; do
+for file in power_model.c power_model.h byt_pm_backend.c byt_pm_backend.h window_probe.c window_probe.h; do
     cp "$file" "$driver/"
 done
 make -C "$KERNEL_HEADERS" M="$driver" \
@@ -44,3 +44,18 @@ On HP board `815D` with Debian kernel `6.1.0-59-amd64`, a supervised start, susp
 The [configuration-trial patch](i915-config-trial.patch) applies after the power-trial patch. It adds `inspect-config` to the same test attribute. Run it after an acknowledged start. It uses the sideband mailbox to read the imaging-unit control register, PCI Command/Status, and the base address. It makes no writes and does not access the camera register window.
 
 On the HP, imaging-unit control returned `0x80000103`, Command/Status returned `0x00100000`, and the base address was zero. Bit 31 of imaging-unit control disables configuration transactions on the primary Intel On-chip System Fabric (IOSF) bus. Bit 30, which disables memory transactions on that bus, was clear. This explains why a check that treated both bits as memory-access restrictions stopped early. It does not establish that the camera register window responds. [Intel register definitions](https://www.intel.co.jp/content/dam/www/public/us/en/documents/datasheets/atom-z36xxx-z37xxx-datasheet-vol-2-329518.pdf#page=714)
+
+## Single status-register read
+
+The [register-window patch](i915-window-trial.patch) is an alternative to the configuration-trial patch and applies after the power-trial patch. It adds `read-status` to the supervised test attribute. Run it once after an acknowledged start.
+
+The test leaves the primary access flags untouched and requires the memory-disable flag to be clear. It saves the original base address and PCI Command settings, enables memory access with bus mastering disabled, and reads one aligned 32-bit word at offset `0x20000`. It restores Command before restoring the base address. If restoration fails, the backend blocks further camera operations.
+
+On the HP, the read returned `0x000000a0`, matching the documented default for the imaging unit status register. The test verified restoration of both configuration registers. Firmware startup and frame capture still need separate tests. [Intel status register definition](https://www.intel.co.jp/content/dam/www/public/us/en/documents/datasheets/atom-z36xxx-z37xxx-datasheet-vol-2-329518.pdf#page=847)
+
+Run the window transaction and rollback tests from this directory:
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -pedantic window_probe.c window_probe_test.c -o /tmp/atomisp-window-test
+/tmp/atomisp-window-test
+```

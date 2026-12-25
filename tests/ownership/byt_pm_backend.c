@@ -70,6 +70,25 @@
 #define BYT_FW_INITIALIZED 1
 #define BYT_FW_START_TIMEOUT_US 500000
 #define BYT_FW_STOP_TIMEOUT_US 100000
+#define BYT_CSI_PORT_READY 0x80100
+#define BYT_CSI_PORT_STATUS 0x80104
+#define BYT_CSI_PORT_TIMEOUT 0x8010c
+#define BYT_CSI_PORT_INIT 0x80110
+#define BYT_CSI_PORT_SYNC 0x8013c
+#define BYT_CSI_PORT_RX 0x80140
+#define BYT_CSI_BACKEND_SELECT 0x8081c
+#define BYT_CSI_ROUTE_A 0x8a000
+#define BYT_CSI_ROUTE_MUX 0x8a00c
+#define BYT_CSI_IRQ_EDGE 0x8c000
+#define BYT_CSI_IRQ_MASK 0x8c004
+#define BYT_CSI_IRQ_STATUS 0x8c008
+#define BYT_CSI_IRQ_CLEAR 0x8c00c
+#define BYT_CSI_IRQ_ENABLE 0x8c010
+#define BYT_ROOT_IRQ_ENABLE 0x510
+#define BYT_CSI_IRQ_SOF BIT(0)
+#define BYT_CSI_IRQ_EOF BIT(1)
+#define BYT_CSI_FRAME_IRQS (BYT_CSI_IRQ_SOF | BYT_CSI_IRQ_EOF)
+#define BYT_CSI_OBSERVE_MS 3000
 
 static DEFINE_MUTEX(owner_lock);
 static struct atomisp_byt_pm *owner;
@@ -747,6 +766,123 @@ static const struct atomisp_window_ops byt_mmu_trial_ops = {
 	.read_status = byt_probe_mmu_page,
 };
 
+static int byt_observe_csi_frames(void *context, atomisp_reg_t *seen)
+{
+	static const struct {
+		u32 offset;
+		u32 value;
+	} settings[] = {
+		{ BYT_CSI_PORT_TIMEOUT, 0x7ffff },
+		{ BYT_CSI_PORT_INIT, 0 },
+		{ BYT_CSI_PORT_SYNC, 0x28282828 },
+		{ BYT_CSI_PORT_RX, 0x04040404 },
+		{ BYT_CSI_ROUTE_A, 1 },
+		{ BYT_CSI_ROUTE_MUX, 0 },
+		{ BYT_CSI_BACKEND_SELECT, 1 },
+		{ BYT_CSI_IRQ_EDGE, BYT_CSI_FRAME_IRQS },
+		{ BYT_CSI_IRQ_ENABLE, BYT_CSI_FRAME_IRQS },
+		{ BYT_CSI_IRQ_MASK, BYT_CSI_FRAME_IRQS },
+		{ BYT_CSI_PORT_READY, 1 },
+	};
+	struct atomisp_byt_pm *pm = context;
+	u32 saved[ARRAY_SIZE(settings)], root_enable, status, receiver_status = 0;
+	unsigned int index, touched = 0;
+	unsigned long deadline;
+	void __iomem *window;
+	int ret;
+	bool restored = true;
+
+	ret = byt_require_scp_reset(pm);
+	if (ret)
+		return ret;
+	ret = byt_read_window_word(pm, BYT_ROOT_IRQ_ENABLE, &root_enable);
+	if (ret || root_enable)
+		return ret ? ret : -EBUSY;
+	window = ioremap(pm->window->start + BYT_CSI_PORT_READY,
+			 BYT_CSI_IRQ_ENABLE - BYT_CSI_PORT_READY + sizeof(u32));
+	if (!window)
+		return -ENOMEM;
+
+	/* Keep host interrupts disabled. Never attach to a configured receiver. */
+	if (readl(window) || readl(window + 0x100) || readl(window + 0x200) ||
+	    readl(window + BYT_CSI_IRQ_ENABLE - BYT_CSI_PORT_READY) ||
+	    readl(window + BYT_CSI_IRQ_MASK - BYT_CSI_PORT_READY) ||
+	    readl(window + BYT_CSI_IRQ_STATUS - BYT_CSI_PORT_READY)) {
+		ret = -EBUSY;
+		goto unmap;
+	}
+	for (index = 0; index < ARRAY_SIZE(saved); index++)
+		saved[index] = readl(window + settings[index].offset - BYT_CSI_PORT_READY);
+	for (index = 0; index < ARRAY_SIZE(saved); index++) {
+		void __iomem *reg = window + settings[index].offset - BYT_CSI_PORT_READY;
+
+		writel(settings[index].value, reg);
+		touched++;
+		if (readl(reg) != settings[index].value) {
+			ret = -EIO;
+			pci_err(pm->graphics, "AtomISP CSI setting at offset %#x failed readback\n",
+				settings[index].offset);
+			goto restore;
+		}
+	}
+	status = readl(window + BYT_CSI_IRQ_STATUS - BYT_CSI_PORT_READY);
+	if (status & BYT_CSI_FRAME_IRQS) {
+		ret = -EBUSY;
+		goto restore;
+	}
+
+	*seen = 0;
+	ret = 0;
+	pci_info(pm->graphics, "AtomISP CSI port 0 armed for frame boundaries\n");
+	/* Keep ownership and the window while allowing the sensor's ACPI power calls. */
+	iosf_mbi_punit_release();
+	deadline = jiffies + msecs_to_jiffies(BYT_CSI_OBSERVE_MS);
+	do {
+		status = readl(window + BYT_CSI_IRQ_STATUS - BYT_CSI_PORT_READY);
+		if (status == U32_MAX) {
+			ret = -ENODATA;
+			break;
+		}
+		*seen |= status & BYT_CSI_FRAME_IRQS;
+		usleep_range(500, 1000);
+	} while (time_before(jiffies, deadline));
+	iosf_mbi_punit_acquire();
+	receiver_status = readl(window + BYT_CSI_PORT_STATUS - BYT_CSI_PORT_READY);
+	pci_info(pm->graphics, "AtomISP CSI port 0 frame start=%u end=%u receiver status %#010x\n",
+		 !!(*seen & BYT_CSI_IRQ_SOF), !!(*seen & BYT_CSI_IRQ_EOF), receiver_status);
+	if (!ret && *seen != BYT_CSI_FRAME_IRQS)
+		ret = -ENODATA;
+restore:
+	/* Disable reception first, then mask and disable the frame event inputs. */
+	while (touched) {
+		void __iomem *reg;
+
+		--touched;
+		reg = window + settings[touched].offset - BYT_CSI_PORT_READY;
+		writel(saved[touched], reg);
+		restored &= readl(reg) == saved[touched];
+	}
+	/* Only acknowledge the two event bits owned by this trial. */
+	writel(BYT_CSI_FRAME_IRQS, window + BYT_CSI_IRQ_CLEAR - BYT_CSI_PORT_READY);
+	readl(window + BYT_CSI_IRQ_STATUS - BYT_CSI_PORT_READY);
+	if (!restored) {
+		pm->model.state = ATOMISP_FAULT;
+		pci_err(pm->graphics, "AtomISP CSI frame-observer rollback unverified\n");
+		ret = -EIO;
+	} else {
+		pci_info(pm->graphics, "AtomISP CSI frame-observer registers restored\n");
+	}
+unmap:
+	iounmap(window);
+	return ret;
+}
+
+static const struct atomisp_window_ops byt_csi_frame_ops = {
+	.read_config = byt_read_config,
+	.write_config = byt_write_config,
+	.read_status = byt_observe_csi_frames,
+};
+
 int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm)
 {
 	u32 power, control, command, base;
@@ -842,6 +978,11 @@ int atomisp_byt_pm_read_fw_state(struct atomisp_byt_pm *pm)
 int atomisp_byt_pm_read_mmu_bases(struct atomisp_byt_pm *pm)
 {
 	return byt_probe_window(pm, &byt_mmu_base_ops, pm);
+}
+
+int atomisp_byt_pm_observe_csi(struct atomisp_byt_pm *pm)
+{
+	return byt_probe_window(pm, &byt_csi_frame_ops, pm);
 }
 
 static int byt_verify_fw_mapping(struct page **pages, const u8 *payload, bool run_firmware)
@@ -1053,6 +1194,7 @@ EXPORT_SYMBOL_GPL(atomisp_byt_pm_resume);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_status);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_fw_state);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_mmu_bases);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_observe_csi);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_trial_mmu_bases);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_trial_scratch_mapping);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_trial_firmware);

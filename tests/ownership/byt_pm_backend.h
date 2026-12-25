@@ -32,6 +32,7 @@ int atomisp_byt_pm_resume(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_read_status(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_read_fw_state(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_read_mmu_bases(struct atomisp_byt_pm *pm);
+int atomisp_byt_pm_observe_csi(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_trial_mmu_bases(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_trial_scratch_mapping(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,

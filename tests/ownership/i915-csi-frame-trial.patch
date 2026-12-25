@@ -1,0 +1,12 @@
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -912,6 +912,9 @@
+ 	} else if (sysfs_streq(buffer, "trial-firmware-start")) {
+ 		operation = "trial-firmware-start";
+ 		ret = atomisp_byt_pm_trial_firmware(pm, device, true);
++	} else if (sysfs_streq(buffer, "observe-csi")) {
++		operation = "observe-csi";
++		ret = atomisp_byt_pm_observe_csi(pm);
+ 	} else {
+ 		return -EINVAL;
+ 	}

@@ -36,5 +36,7 @@ The test verifies the serial output mode and noncontinuous clock with sensor reg
 
 Set `small_frame=1` with `stream_test=1` to use a 48 × 48 crop of the legacy RAW10 mode for the on-chip capture-buffer test. The test verifies the width and height in the sensor registers after the stream starts. On HP board `815D`, the sensor reported the requested dimensions, its heartbeat advanced, and it returned to standby and then `D3hot`.
 
+Use `stream_observe_ms=1600` to keep the color bars running while a separate receiver test requests shutdown. The default is 250 milliseconds, and the test accepts 250 through 2,000 milliseconds. On the same board, a 1,600-millisecond trial advanced the heartbeat by 113 and verified standby and `D3hot` afterward.
+
 - [Upstream sensor chip-ID check](https://github.com/torvalds/linux/blob/v7.2/drivers/media/i2c/mt9m114.c)
 - [Legacy sensor reset sequence](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/atomisp-mt9m114.c)

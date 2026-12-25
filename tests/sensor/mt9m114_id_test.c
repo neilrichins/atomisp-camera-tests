@@ -37,6 +37,10 @@ static bool small_frame;
 module_param(small_frame, bool, 0444);
 MODULE_PARM_DESC(small_frame, "Use a 48 x 48 crop in the bounded stream test");
 
+static unsigned int stream_observe_ms = 250;
+module_param(stream_observe_ms, uint, 0444);
+MODULE_PARM_DESC(stream_observe_ms, "Color bar streaming interval in milliseconds (250 to 2000)");
+
 struct mt9m114_test_register {
 	u16 reg;
 	u16 value;
@@ -243,12 +247,13 @@ static int mt9m114_test_stream(struct i2c_client *client)
 	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &before);
 	if (ret)
 		goto standby;
-	msleep(250);
+	msleep(stream_observe_ms);
 	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &after);
 	if (!ret && before == after)
 		ret = -ENODATA;
 	if (!ret)
-		dev_info(dev, "sensor frame heartbeat advanced by %u in 250 ms\n", (u16)(after - before));
+		dev_info(dev, "sensor frame heartbeat advanced by %u in %u ms\n",
+			 (u16)(after - before), stream_observe_ms);
 
 standby:
 	stop = mt9m114_set_state(client, MT9M114_ENTER_STANDBY, MT9M114_STANDBY);
@@ -280,6 +285,8 @@ static int mt9m114_id_probe(struct i2c_client *client)
 		return -EOPNOTSUPP;
 	if (stream_test && !reset_gpio)
 		return dev_err_probe(&client->dev, -EINVAL, "stream test requires verified reset GPIO\n");
+	if (stream_test && (stream_observe_ms < 250 || stream_observe_ms > 2000))
+		return dev_err_probe(&client->dev, -EINVAL, "stream observation must be between 250 and 2000 ms\n");
 
 	if (reset_gpio) {
 		ret = mt9m114_pulse_reset(&client->dev);

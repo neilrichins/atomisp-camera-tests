@@ -31,6 +31,7 @@ int atomisp_byt_pm_resume(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_read_status(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_read_fw_state(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_read_mmu_bases(struct atomisp_byt_pm *pm);
+int atomisp_byt_pm_trial_mmu_bases(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm);
 /* Call after child detach. Started state moves into the independent backend. */
 int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm);

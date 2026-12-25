@@ -85,6 +85,47 @@ static void test(struct fixture fixture, int expected, bool fault,
 		assert(status == 0xa0 && fixture.command == 0x400);
 }
 
+struct mmu_fixture {
+	atomisp_reg_t bases[2];
+	unsigned int writes, discard_write;
+	bool alias;
+};
+
+static atomisp_reg_t read_mmu_base(void *context, unsigned int unit)
+{
+	struct mmu_fixture *f = context;
+
+	return f->bases[f->alias ? 0 : unit];
+}
+
+static void write_mmu_base(void *context, unsigned int unit, atomisp_reg_t value)
+{
+	struct mmu_fixture *f = context;
+
+	if (++f->writes != f->discard_write)
+		f->bases[f->alias ? 0 : unit] = value;
+}
+
+static void test_mmu(struct mmu_fixture fixture, atomisp_reg_t page_number,
+		     int expected, bool fault, unsigned int writes)
+{
+	const struct atomisp_mmu_base_ops mmu_ops = {
+		.read = read_mmu_base,
+		.write = write_mmu_base,
+	};
+	bool restore_failed;
+	int ret;
+
+	ret = atomisp_probe_mmu_bases(&mmu_ops, &fixture, page_number, &restore_failed);
+	assert(ret == expected);
+	assert(restore_failed == fault);
+	assert(fixture.writes == writes);
+	if (writes && !fault)
+		assert(fixture.bases[0] == 0 && fixture.bases[1] == 0);
+	if (fault)
+		assert((fixture.bases[0] == 0) != (fixture.bases[1] == 0));
+}
+
 int main(void)
 {
 	assert(atomisp_window_access_check(0x80000103U) == 0);
@@ -101,6 +142,17 @@ int main(void)
 	test((struct fixture){ .fail_read = true }, -ENODATA, false, "B+r-b");
 	test((struct fixture){ .fail_write = 3 }, -EIO, true, "B+r-");
 	test((struct fixture){ .fail_write = 4 }, -EIO, true, "B+r-b");
+	test_mmu((struct mmu_fixture){ 0 }, 0x1234, 0, false, 4);
+	test_mmu((struct mmu_fixture){ 0 }, 0, -EINVAL, false, 0);
+	test_mmu((struct mmu_fixture){ 0 }, 0x1000000, -EINVAL, false, 0);
+	test_mmu((struct mmu_fixture){ .bases = { 1, 0 } }, 0x1234, -EBUSY, false, 0);
+	test_mmu((struct mmu_fixture){ .bases = { 0, 1 } }, 0x1234, -EBUSY, false, 0);
+	test_mmu((struct mmu_fixture){ .alias = true }, 0x1234, -EIO, false, 3);
+	test_mmu((struct mmu_fixture){ .discard_write = 1 }, 0x1234, -EIO, false, 3);
+	test_mmu((struct mmu_fixture){ .discard_write = 2 }, 0x1234, -EIO, false, 4);
+	test_mmu((struct mmu_fixture){ .discard_write = 3 }, 0x1234, -EIO, true, 4);
+	test_mmu((struct mmu_fixture){ .discard_write = 4 }, 0x1234, -EIO, true, 4);
 	puts("14 offline AtomISP window access cases passed");
+	puts("10 offline AtomISP MMU base cases passed");
 	return 0;
 }

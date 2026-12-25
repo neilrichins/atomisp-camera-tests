@@ -76,3 +76,31 @@ fault:
 	*restore_failed = true;
 	return restore;
 }
+
+int atomisp_probe_mmu_bases(const struct atomisp_mmu_base_ops *ops, void *context,
+			   atomisp_reg_t page_number, bool *restore_failed)
+{
+	int ret = 0;
+
+	*restore_failed = false;
+	if (!page_number || page_number > 0xffffffU)
+		return -EINVAL;
+	if (ops->read(context, 0) || ops->read(context, 1))
+		return -EBUSY;
+
+	ops->write(context, 0, page_number);
+	/* Read back the write and verify that it left the other base untouched. */
+	if (ops->read(context, 0) != page_number || ops->read(context, 1)) {
+		ret = -EIO;
+	} else {
+		ops->write(context, 1, page_number);
+		if (ops->read(context, 1) != page_number || ops->read(context, 0) != page_number)
+			ret = -EIO;
+	}
+
+	/* Even a rejected write may have taken effect. Restore both bases. */
+	ops->write(context, 1, 0);
+	ops->write(context, 0, 0);
+	*restore_failed = (ops->read(context, 1) | ops->read(context, 0)) != 0;
+	return *restore_failed ? -EIO : ret;
+}

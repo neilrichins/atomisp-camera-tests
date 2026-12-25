@@ -5,6 +5,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
@@ -12,6 +13,7 @@
 #include <linux/sizes.h>
 
 #include <asm/iosf_mbi.h>
+#include <asm/cacheflush.h>
 
 #include "byt_pm_backend.h"
 #include "window_probe.h"
@@ -426,6 +428,70 @@ static const struct atomisp_window_ops byt_mmu_base_ops = {
 	.read_status = byt_read_mmu_bases,
 };
 
+struct byt_mmu_trial {
+	struct atomisp_byt_pm *pm;
+	struct page *page;
+	bool restore_failed;
+};
+
+static atomisp_reg_t byt_mmu_read(void *context, unsigned int unit)
+{
+	void __iomem **bases = context;
+
+	return readl(bases[unit]);
+}
+
+static void byt_mmu_write(void *context, unsigned int unit, atomisp_reg_t value)
+{
+	void __iomem **bases = context;
+
+	writel(value, bases[unit]);
+}
+
+static const struct atomisp_mmu_base_ops byt_mmu_register_ops = {
+	.read = byt_mmu_read,
+	.write = byt_mmu_write,
+};
+
+static int byt_probe_mmu_page(void *context, atomisp_reg_t *unused)
+{
+	struct byt_mmu_trial *trial = context;
+	struct atomisp_byt_pm *pm = trial->pm;
+	void __iomem *bases[2];
+	int ret;
+
+	ret = byt_require_scp_reset(pm);
+	if (ret)
+		return ret;
+	bases[0] = ioremap(pm->window->start + BYT_DATA_MMU_BASE_REGISTER, sizeof(u32));
+	if (!bases[0])
+		return -ENOMEM;
+	bases[1] = ioremap(pm->window->start + BYT_ICACHE_MMU_BASE_REGISTER, sizeof(u32));
+	if (!bases[1]) {
+		iounmap(bases[0]);
+		return -ENOMEM;
+	}
+
+	pci_info(pm->graphics, "AtomISP testing both MMU bases with an invalid-entry table\n");
+	ret = atomisp_probe_mmu_bases(&byt_mmu_register_ops, bases, page_to_pfn(trial->page),
+				     &trial->restore_failed);
+	if (trial->restore_failed) {
+		pm->model.state = ATOMISP_FAULT;
+		pci_err(pm->graphics, "AtomISP MMU rollback unverified, page retained until reboot\n");
+	} else if (!ret) {
+		pci_info(pm->graphics, "AtomISP both MMU bases accepted the trial page and were restored\n");
+	}
+	iounmap(bases[1]);
+	iounmap(bases[0]);
+	return ret;
+}
+
+static const struct atomisp_window_ops byt_mmu_trial_ops = {
+	.read_config = byt_read_config,
+	.write_config = byt_write_config,
+	.read_status = byt_probe_mmu_page,
+};
+
 int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm)
 {
 	u32 power, control, command, base;
@@ -464,7 +530,7 @@ unlock:
 }
 
 static int byt_probe_window(struct atomisp_byt_pm *pm,
-			    const struct atomisp_window_ops *ops)
+			    const struct atomisp_window_ops *ops, void *context)
 {
 	u32 power, control, status;
 	bool restore_failed;
@@ -492,7 +558,7 @@ static int byt_probe_window(struct atomisp_byt_pm *pm,
 		}
 	}
 	if (!result) {
-		result = atomisp_probe_window(ops, pm, pm->window->start,
+		result = atomisp_probe_window(ops, context, pm->window->start,
 					      &status, &restore_failed);
 		if (restore_failed) {
 			pm->model.state = ATOMISP_FAULT;
@@ -510,17 +576,36 @@ unlock:
 
 int atomisp_byt_pm_read_status(struct atomisp_byt_pm *pm)
 {
-	return byt_probe_window(pm, &byt_window_ops);
+	return byt_probe_window(pm, &byt_window_ops, pm);
 }
 
 int atomisp_byt_pm_read_fw_state(struct atomisp_byt_pm *pm)
 {
-	return byt_probe_window(pm, &byt_fw_state_ops);
+	return byt_probe_window(pm, &byt_fw_state_ops, pm);
 }
 
 int atomisp_byt_pm_read_mmu_bases(struct atomisp_byt_pm *pm)
 {
-	return byt_probe_window(pm, &byt_mmu_base_ops);
+	return byt_probe_window(pm, &byt_mmu_base_ops, pm);
+}
+
+int atomisp_byt_pm_trial_mmu_bases(struct atomisp_byt_pm *pm)
+{
+	struct byt_mmu_trial trial = { .pm = pm };
+	int ret;
+
+	if (PAGE_SIZE != SZ_4K)
+		return -EOPNOTSUPP;
+	trial.page = alloc_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
+	if (!trial.page)
+		return -ENOMEM;
+
+	/* Bit 31 is clear in every entry, so the trial exposes no mapped pages. */
+	clflush_cache_range(page_address(trial.page), PAGE_SIZE);
+	ret = byt_probe_window(pm, &byt_mmu_trial_ops, &trial);
+	if (!trial.restore_failed)
+		__free_page(trial.page);
+	return ret;
 }
 
 int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm)
@@ -587,6 +672,7 @@ EXPORT_SYMBOL_GPL(atomisp_byt_pm_resume);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_status);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_fw_state);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_mmu_bases);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_trial_mmu_bases);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_inspect_config);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_handoff);
 #else

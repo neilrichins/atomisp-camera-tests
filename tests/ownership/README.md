@@ -73,3 +73,13 @@ Apply the [memory management unit (MMU) patch](i915-mmu-trial.patch) after the f
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, both registers reported zero and the transaction restored PCI Command and the base address. This is the baseline before programming a page table. Address translation and device access to system memory still require a test.
 
 The Linux AtomISP driver programs the same page-table base in both units. Each register takes a physical page number. For the scalar processor payload identified by the [firmware metadata check](../firmware/README.md), a page-aligned mapping needs 57 pages of 4 KiB. The initialized data starts at the beginning of the last page. [Linux MMU setup](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/sh_css_mmu.c) [Linux page encoding](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/mmu/sh_mmu_mrfld.c)
+
+## Temporary page-table base readback
+
+Apply the [base-write patch](i915-mmu-base-write-trial.patch) after the MMU baseline patch and rebuild both modules. On the supervised test boot, issue `trial-mmu-bases` once after an acknowledged `start`. The test requires bus mastering to be disabled, the scalar processor to report reset, and both base registers to contain zero. It allocates one zeroed 4 KiB page below 4 GiB. Every page-table entry has its valid bit clear.
+
+The test writes the page number to the data base, checks readback and confirms that the instruction-cache base is still zero, then programs the instruction-cache base and checks both. It restores both bases to zero and verifies the result before releasing the page. If it cannot verify that rollback, the backend enters its fault state and retains the page until reboot. The page number is omitted from the log.
+
+The `window_probe_test.c` cases above also cover successful base readback, invalid input, nonzero baseline registers, mirrored registers, rejected writes and failed rollback. This trial checks register behavior. Hardware address translation and firmware execution are separate tests.
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, both registers accepted the temporary page number and returned to zero. The test also verified restoration of PCI Command and the register-window base address.

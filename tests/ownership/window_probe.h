@@ -20,4 +20,12 @@ int atomisp_window_access_check(atomisp_reg_t control);
 int atomisp_probe_window(const struct atomisp_window_ops *ops, void *context,
 			 atomisp_reg_t base, atomisp_reg_t *status, bool *restore_failed);
 
+struct atomisp_mmu_base_ops {
+	atomisp_reg_t (*read)(void *context, unsigned int unit);
+	void (*write)(void *context, unsigned int unit, atomisp_reg_t value);
+};
+
+int atomisp_probe_mmu_bases(const struct atomisp_mmu_base_ops *ops, void *context,
+			   atomisp_reg_t page_number, bool *restore_failed);
+
 #endif

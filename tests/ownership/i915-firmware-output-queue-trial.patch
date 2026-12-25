@@ -1,0 +1,12 @@
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -915,6 +915,9 @@
+ 	} else if (sysfs_streq(buffer, "trial-firmware-buffer-handoff")) {
+ 		operation = "trial-firmware-buffer-handoff";
+ 		ret = atomisp_byt_pm_trial_firmware(pm, device, ATOMISP_FW_BUFFER_HANDOFF);
++	} else if (sysfs_streq(buffer, "trial-firmware-output-queue")) {
++		operation = "trial-firmware-output-queue";
++		ret = atomisp_byt_pm_trial_firmware(pm, device, ATOMISP_FW_OUTPUT_QUEUE);
+ 	} else if (sysfs_streq(buffer, "observe-csi")) {
+ 		operation = "observe-csi";
+ 		ret = atomisp_byt_pm_observe_csi(pm, 0, false);

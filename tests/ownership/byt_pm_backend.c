@@ -84,6 +84,17 @@
 #define BYT_FW_MIPI_BUFFER_ADDRESS (BYT_FW_GROUP_ADDRESS + SZ_4K)
 #define BYT_FW_MIPI_BUFFER_PAGES 2
 #define BYT_FW_MIPI_READY_EVENT 0x05010100U
+/* Linux 6.1 host_sp_queues layout for thread 0, queue C. */
+#define BYT_FW_OUTPUT_DESC (BYT_FW_HOST_QUEUE + 8)
+#define BYT_FW_OUTPUT_ELEMENTS (BYT_FW_HOST_QUEUE + 208)
+#define BYT_FW_OUTPUT_QUEUE_SIZE 6
+#define BYT_FW_OUTPUT_EVENT 0x00000200U
+#define BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS (BYT_FW_GROUP_ADDRESS + SZ_4K)
+#define BYT_FW_OUTPUT_FRAME_ADDRESS (BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS + SZ_4K)
+/* 48 rows of 128 samples (two 64-sample vectors) stored as 16-bit words. */
+#define BYT_FW_OUTPUT_FRAME_PAGES 3
+#define BYT_FW_OUTPUT_PAGES (1 + BYT_FW_OUTPUT_FRAME_PAGES)
+#define BYT_FW_OUTPUT_MARKER 0xa5
 #define BYT_FW_HOST_COMMAND_READY 1
 #define BYT_FW_HOST_COMMAND_DUMMY 2
 #define BYT_FW_QUEUE_TIMEOUT_US 250000
@@ -507,6 +518,7 @@ struct byt_mmu_trial {
 	unsigned int data_pages;
 	bool run_firmware;
 	bool buffer_handoff;
+	bool output_queue;
 	bool retain_pages;
 };
 
@@ -549,33 +561,65 @@ static const u32 byt_handoff_offsets[] = {
 	BYT_FW_MIPI_FRAME_PORT1, BYT_FW_MIPI_METADATA_PORT1, BYT_FW_MIPI_COUNT,
 };
 
-struct byt_handoff_state {
-	u32 saved[ARRAY_SIZE(byt_handoff_offsets)];
+struct byt_fw_ring_state {
 	u32 descriptor;
-	u32 entry;
-	u8 slot;
-	bool entry_written;
+	u32 saved_entry;
+	void __iomem *entry;
+	u8 old_index;
+	u8 new_index;
 };
 
-static int byt_test_buffer_handoff(struct atomisp_byt_pm *pm, void __iomem *dmem,
-				   struct byt_handoff_state *state)
+struct byt_handoff_state {
+	u32 saved[ARRAY_SIZE(byt_handoff_offsets)];
+	struct byt_fw_ring_state events;
+	struct byt_fw_ring_state output;
+};
+
+static int byt_fw_enqueue(void __iomem *desc, void __iomem *elements, u8 capacity,
+			  u32 value, struct byt_fw_ring_state *ring)
 {
-	const u32 values[] = {
-		BYT_FW_HOST_COMMAND_READY, 0, 0, 0, BYT_FW_MIPI_BUFFER_ADDRESS, 0, 1,
+	u8 size = readb(desc);
+	u8 start = readb(desc + 2);
+	u8 end = readb(desc + 3);
+
+	/* Firmware initializes the descriptor. Only the producer end is host-owned. */
+	if (size != capacity || start != end || end >= size)
+		return -EPROTO;
+
+	ring->old_index = end;
+	ring->new_index = (end + 1) % size;
+	ring->entry = elements + end * sizeof(u32);
+	ring->saved_entry = readl(ring->entry);
+	writel(value, ring->entry);
+	if (readl(ring->entry) != value)
+		return -EIO;
+	writeb(ring->new_index, desc + 3);
+	return readb(desc + 3) == ring->new_index ? 0 : -EIO;
+}
+
+static bool byt_fw_restore_ring(void __iomem *desc, const struct byt_fw_ring_state *ring)
+{
+	bool restored = true;
+
+	if (ring->entry) {
+		writel(ring->saved_entry, ring->entry);
+		restored = readl(ring->entry) == ring->saved_entry;
+	}
+	writel(ring->descriptor, desc);
+	return (readl(desc) == ring->descriptor) && restored;
+}
+
+static int byt_test_buffer_handoff(struct atomisp_byt_pm *pm, void __iomem *dmem,
+				   struct byt_handoff_state *state, bool output_queue)
+{
+	u32 values[] = {
+		BYT_FW_HOST_COMMAND_READY, 0, 0, 0,
+		output_queue ? 0 : BYT_FW_MIPI_BUFFER_ADDRESS, 0, output_queue ? 0 : 1,
 	};
-	u8 size, start, end, consumed;
+	u8 consumed;
 	u32 response;
 	int ret;
 
-	/* Firmware initializes the descriptor. Only the producer end is host-owned. */
-	size = readb(dmem + BYT_FW_PSYS_DESC);
-	start = readb(dmem + BYT_FW_PSYS_DESC + 2);
-	end = readb(dmem + BYT_FW_PSYS_DESC + 3);
-	if (size != BYT_FW_PSYS_QUEUE_SIZE || start != end || end >= size) {
-		pci_err(pm->graphics, "AtomISP unexpected firmware queue descriptor (size %u, start %u, end %u)\n",
-			size, start, end);
-		return -EPROTO;
-	}
 	for (unsigned int index = 0; index < ARRAY_SIZE(values); index++) {
 		writel(values[index], dmem + byt_handoff_offsets[index]);
 		if (readl(dmem + byt_handoff_offsets[index]) != values[index])
@@ -594,20 +638,35 @@ static int byt_test_buffer_handoff(struct atomisp_byt_pm *pm, void __iomem *dmem
 	if (ret || response != BYT_FW_HOST_COMMAND_READY)
 		return ret ? ret : -EIO;
 
-	state->slot = end;
-	state->entry = readl(dmem + BYT_FW_PSYS_ELEMENTS + end * sizeof(u32));
-	state->entry_written = true;
-	writel(BYT_FW_MIPI_READY_EVENT, dmem + BYT_FW_PSYS_ELEMENTS + end * sizeof(u32));
-	if (readl(dmem + BYT_FW_PSYS_ELEMENTS + end * sizeof(u32)) != BYT_FW_MIPI_READY_EVENT)
-		return -EIO;
-	end = (end + 1) % size;
-	writeb(end, dmem + BYT_FW_PSYS_DESC + 3);
+	if (output_queue) {
+		ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC, dmem + BYT_FW_OUTPUT_ELEMENTS,
+				     BYT_FW_OUTPUT_QUEUE_SIZE, BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS,
+				     &state->output);
+		if (ret) {
+			pci_err(pm->graphics, "AtomISP output descriptor enqueue failed: %d\n", ret);
+			return ret;
+		}
+	}
+	ret = byt_fw_enqueue(dmem + BYT_FW_PSYS_DESC, dmem + BYT_FW_PSYS_ELEMENTS,
+			     BYT_FW_PSYS_QUEUE_SIZE,
+			     output_queue ? BYT_FW_OUTPUT_EVENT : BYT_FW_MIPI_READY_EVENT,
+			     &state->events);
+	if (ret) {
+		pci_err(pm->graphics, "AtomISP event enqueue failed: %d\n", ret);
+		return ret;
+	}
 	ret = readb_poll_timeout(dmem + BYT_FW_PSYS_DESC + 2, consumed,
-				  consumed == end || consumed == U8_MAX, 100, BYT_FW_QUEUE_TIMEOUT_US);
-	if (ret || consumed != end)
+				 consumed == state->events.new_index || consumed == U8_MAX,
+				 100, BYT_FW_QUEUE_TIMEOUT_US);
+	if (ret || consumed != state->events.new_index)
 		return ret ? ret : -EIO;
-	pci_info(pm->graphics, "AtomISP firmware consumed the port 1 MIPI buffer-ready event (queue %u -> %u)\n",
-		 start, consumed);
+	if (output_queue)
+		pci_info(pm->graphics, "AtomISP firmware consumed the output-buffer event (event queue %u -> %u, output queue %u -> %u)\n",
+			 state->events.old_index, consumed, state->output.old_index,
+			 readb(dmem + BYT_FW_OUTPUT_DESC + 2));
+	else
+		pci_info(pm->graphics, "AtomISP firmware consumed the port 1 MIPI buffer-ready event (queue %u -> %u)\n",
+			 state->events.old_index, consumed);
 	return 0;
 }
 
@@ -648,7 +707,9 @@ static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
 	if (trial->buffer_handoff) {
 		for (index = 0; index < ARRAY_SIZE(handoff.saved); index++)
 			handoff.saved[index] = readl(dmem + byt_handoff_offsets[index]);
-		handoff.descriptor = readl(dmem + BYT_FW_PSYS_DESC);
+		handoff.events.descriptor = readl(dmem + BYT_FW_PSYS_DESC);
+		if (trial->output_queue)
+			handoff.output.descriptor = readl(dmem + BYT_FW_OUTPUT_DESC);
 	}
 	for (index = 0; index < ARRAY_SIZE(saved); index++)
 		saved[index] = readl(dmem + dmem_offsets[index]);
@@ -685,7 +746,7 @@ static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
 		if (!ret)
 			pci_info(pm->graphics, "AtomISP scalar firmware reported initialized\n");
 		if (!ret && trial->buffer_handoff)
-			ret = byt_test_buffer_handoff(pm, dmem, &handoff);
+			ret = byt_test_buffer_handoff(pm, dmem, &handoff, trial->output_queue);
 
 		writel(0, ctrl);
 		writel(BYT_SCP_RESET, ctrl);
@@ -726,14 +787,9 @@ restore:
 			writel(handoff.saved[index], dmem + byt_handoff_offsets[index]);
 			restored &= readl(dmem + byt_handoff_offsets[index]) == handoff.saved[index];
 		}
-		if (handoff.entry_written) {
-			void __iomem *slot = dmem + BYT_FW_PSYS_ELEMENTS + handoff.slot * sizeof(u32);
-
-			writel(handoff.entry, slot);
-			restored &= readl(slot) == handoff.entry;
-		}
-		writel(handoff.descriptor, dmem + BYT_FW_PSYS_DESC);
-		restored &= readl(dmem + BYT_FW_PSYS_DESC) == handoff.descriptor;
+		restored &= byt_fw_restore_ring(dmem + BYT_FW_PSYS_DESC, &handoff.events);
+		if (trial->output_queue)
+			restored &= byt_fw_restore_ring(dmem + BYT_FW_OUTPUT_DESC, &handoff.output);
 	}
 	if (!restored) {
 		trial->retain_pages = true;
@@ -1194,9 +1250,12 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 	struct byt_mmu_trial trial = {
 		.pm = pm, .startup = startup, .data_pages = data_pages,
 		.run_firmware = operation != ATOMISP_FW_STAGE,
-		.buffer_handoff = operation == ATOMISP_FW_BUFFER_HANDOFF,
+		.buffer_handoff = operation == ATOMISP_FW_BUFFER_HANDOFF ||
+				  operation == ATOMISP_FW_OUTPUT_QUEUE,
+		.output_queue = operation == ATOMISP_FW_OUTPUT_QUEUE,
 	};
-	struct page *pages[3 + BYT_FW_PAGES + BYT_FW_MIPI_BUFFER_PAGES];
+	struct page *pages[3 + BYT_FW_PAGES + BYT_FW_OUTPUT_PAGES];
+	const unsigned int descriptor_page = BYT_FW_PAGES + 3;
 	unsigned int count = data_pages ? 2 + data_pages : 1;
 	unsigned int allocated;
 	int ret;
@@ -1241,9 +1300,38 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		if (ret)
 			goto free_pages;
 	}
+	if (trial.output_queue) {
+		void *descriptor = page_address(pages[descriptor_page]);
+
+		/* sh_css_hmm_buffer: the first word is payload.frame.frame_data. */
+		put_unaligned_le32(BYT_FW_OUTPUT_FRAME_ADDRESS, descriptor);
+		clflush_cache_range(descriptor, PAGE_SIZE);
+		for (unsigned int index = descriptor_page + 1; index < count; index++) {
+			void *frame = page_address(pages[index]);
+
+			memset(frame, BYT_FW_OUTPUT_MARKER, PAGE_SIZE);
+			clflush_cache_range(frame, PAGE_SIZE);
+		}
+	}
 	ret = byt_probe_window(pm, &byt_mmu_trial_ops, &trial);
 	if (trial.retain_pages)
 		return ret;
+	if (!ret && trial.output_queue) {
+		bool intact = true;
+
+		for (unsigned int index = descriptor_page + 1; index < count; index++) {
+			void *frame = page_address(pages[index]);
+
+			clflush_cache_range(frame, PAGE_SIZE);
+			intact &= !memchr_inv(frame, BYT_FW_OUTPUT_MARKER, PAGE_SIZE);
+		}
+		if (!intact) {
+			pci_err(pm->graphics, "AtomISP output frame changed without a stream start\n");
+			ret = -EIO;
+		} else {
+			pci_info(pm->graphics, "AtomISP output frame marker intact after firmware stop\n");
+		}
+	}
 free_pages:
 	while (allocated)
 		__free_page(pages[--allocated]);
@@ -1276,6 +1364,8 @@ int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *devi
 		data_pages++;
 	if (operation == ATOMISP_FW_BUFFER_HANDOFF)
 		data_pages += BYT_FW_MIPI_BUFFER_PAGES;
+	if (operation == ATOMISP_FW_OUTPUT_QUEUE)
+		data_pages += BYT_FW_OUTPUT_PAGES;
 
 	ret = request_firmware_direct(&firmware, BYT_FW_NAME, device);
 	if (ret)

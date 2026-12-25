@@ -40,6 +40,7 @@ enum atomisp_fw_trial {
 	ATOMISP_FW_STAGE,
 	ATOMISP_FW_START,
 	ATOMISP_FW_BUFFER_HANDOFF,
+	ATOMISP_FW_OUTPUT_QUEUE,
 };
 
 int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,

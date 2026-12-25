@@ -36,8 +36,14 @@ int atomisp_byt_pm_observe_csi(struct atomisp_byt_pm *pm, unsigned int port,
 			       bool single_lane);
 int atomisp_byt_pm_trial_mmu_bases(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_trial_scratch_mapping(struct atomisp_byt_pm *pm);
+enum atomisp_fw_trial {
+	ATOMISP_FW_STAGE,
+	ATOMISP_FW_START,
+	ATOMISP_FW_BUFFER_HANDOFF,
+};
+
 int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
-				 bool run_firmware);
+				 enum atomisp_fw_trial operation);
 int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm);
 /* Call after child detach. Started state moves into the independent backend. */
 int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm);

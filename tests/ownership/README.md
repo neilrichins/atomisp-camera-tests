@@ -103,3 +103,13 @@ The test allocates one directory, one second-level table, and 57 payload pages b
 Bus mastering stays disabled throughout. This test leaves firmware execution and device memory translation for a later trial.
 
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the 57-page firmware staging test passed. Both page-table base registers returned to zero, all six startup words matched their original values after restoration, and the register-window transaction restored PCI Command and its base address. The scalar processor status remained `0x000000a0` and DMA command status remained `0x00000001`.
+
+## Supervised scalar firmware start
+
+Apply the [firmware-start patch](i915-firmware-start-trial.patch) after the staging patch and rebuild both modules. Use a recoverable one-time boot with an active hardware watchdog, a stock boot fallback, and a live kernel log on a second machine. Use the same temporary local firmware file as in the dry run. Issue `trial-firmware-start` once after the imaging unit acknowledges `start`.
+
+The test uses the verified 57-page payload mapping and one additional zeroed page for the idle firmware group. It verifies the startup words, resets the software-state word to zero, and configures the instruction-cache base and scalar entry address. It invalidates both translation caches and the scalar instruction cache, enables bus mastering with legacy interrupts disabled, and issues one RUN and START sequence. The test allows 500 ms for the firmware to report state `1` (initialized). It sends no sensor or streaming command. [Linux scalar startup](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/runtime/spctrl/src/spctrl.c)
+
+The test resets the scalar processor, checks that the direct memory access (DMA) engine is idle, and disables bus mastering before restoring the startup words and both page-table bases. If it cannot verify quiescence, it keeps the page-table bases and the allocated pages in place until reboot, blocks further camera operations, and leaves the outer PCI Command rollback in effect.
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the software-state word changed from the host-seeded `0` to `1`. The test confirmed the scalar processor returned to `0x000000a0`, bus mastering was disabled, and the DMA status reported idle in its low four bits. It verified restoration of the startup words, both page-table bases, PCI Command, and the register-window base address. Frame capture remains untested.

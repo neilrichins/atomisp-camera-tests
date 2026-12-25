@@ -96,8 +96,12 @@ int atomisp_probe_mmu_bases(const struct atomisp_mmu_base_ops *ops, void *contex
 		ops->write(context, 1, page_number);
 		if (ops->read(context, 1) != page_number || ops->read(context, 0) != page_number)
 			ret = -EIO;
-		else if (ops->check)
-			ret = ops->check(context);
+		else if (ops->check) {
+			ret = ops->check(context, restore_failed);
+			/* A client that cannot quiesce hardware must keep its mapping. */
+			if (*restore_failed)
+				return ret ? ret : -EIO;
+		}
 	}
 
 	/* Even a rejected write may have taken effect. Restore both bases. */

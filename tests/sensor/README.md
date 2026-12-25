@@ -32,5 +32,7 @@ sudo rmmod mt9m114_id_test
 
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the sensor reported streaming and its heartbeat advanced by 20 during the sampling interval. It then reported standby, and its power state returned to `D3hot` after unload. The heartbeat is a sensor-side observation. The test stores no image data. [MT9M114 register reference, sensor heartbeat and system manager](https://cdck-file-uploads-canada1.s3.dualstack.ca-central-1.amazonaws.com/flex029/uploads/openmv1/original/2X/2/2e8b6c85f3ac9bcf196e2b96f26dd01ea44e90dc.pdf#page=47)
 
+The test verifies the serial output mode and noncontinuous clock with sensor register readback. [Linux sensor output setup](https://github.com/torvalds/linux/blob/19ccdec18fd37b0d8444f1eccf231f2e344450a2/drivers/media/i2c/mt9m114.c)
+
 - [Upstream sensor chip-ID check](https://github.com/torvalds/linux/blob/v7.2/drivers/media/i2c/mt9m114.c)
 - [Legacy sensor reset sequence](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/atomisp-mt9m114.c)

@@ -88,6 +88,10 @@
 #define BYT_CSI_IRQ_SOF BIT(0)
 #define BYT_CSI_IRQ_EOF BIT(1)
 #define BYT_CSI_FRAME_IRQS (BYT_CSI_IRQ_SOF | BYT_CSI_IRQ_EOF)
+#define BYT_CSI_PORT_STRIDE 0x100
+#define BYT_CSI_PORT_COUNT 3
+#define BYT_CSI_PHY_FIELDS 0x000f03ff
+#define BYT_CSI_LANE_TIMING_MASK 0xff
 #define BYT_CSI_OBSERVE_MS 3000
 
 static DEFINE_MUTEX(owner_lock);
@@ -766,31 +770,62 @@ static const struct atomisp_window_ops byt_mmu_trial_ops = {
 	.read_status = byt_probe_mmu_page,
 };
 
+struct byt_csi_trial {
+	struct atomisp_byt_pm *pm;
+	unsigned int port;
+	bool single_lane;
+};
+
+static int byt_csi_phy_write_verify(struct atomisp_byt_pm *pm, u32 value)
+{
+	u32 observed;
+	int ret;
+
+	ret = byt_write_config(pm, BYT_ISP_CSI_CONTROL, value);
+	if (!ret)
+		ret = byt_read_config(pm, BYT_ISP_CSI_CONTROL, &observed);
+	if (ret)
+		return ret;
+	return observed == value ? 0 : -EIO;
+}
+
 static int byt_observe_csi_frames(void *context, atomisp_reg_t *seen)
 {
-	static const struct {
+	struct byt_csi_trial *trial = context;
+	struct atomisp_byt_pm *pm = trial->pm;
+	unsigned int port = trial->port;
+	u32 port_offset = port * BYT_CSI_PORT_STRIDE;
+	/* Bay Trail lane layouts 1-1-0, 4-1-0 and 3-1-1, respectively. */
+	static const u32 single_lane_phy[BYT_CSI_PORT_COUNT] = {
+		(3U << 16) | BIT(3) | BIT(1) | BIT(2),
+		BIT(7) | BIT(0) | BIT(2),
+		(8U << 16) | BIT(8) | BIT(0) | BIT(1),
+	};
+	const u32 lane_timing_mask = trial->single_lane ? BYT_CSI_LANE_TIMING_MASK : U32_MAX;
+	const struct {
 		u32 offset;
 		u32 value;
+		u32 mask;
 	} settings[] = {
-		{ BYT_CSI_PORT_TIMEOUT, 0x7ffff },
-		{ BYT_CSI_PORT_INIT, 0 },
-		{ BYT_CSI_PORT_SYNC, 0x28282828 },
-		{ BYT_CSI_PORT_RX, 0x04040404 },
-		{ BYT_CSI_ROUTE_A, 1 },
-		{ BYT_CSI_ROUTE_MUX, 0 },
-		{ BYT_CSI_BACKEND_SELECT, 1 },
-		{ BYT_CSI_IRQ_EDGE, BYT_CSI_FRAME_IRQS },
-		{ BYT_CSI_IRQ_ENABLE, BYT_CSI_FRAME_IRQS },
-		{ BYT_CSI_IRQ_MASK, BYT_CSI_FRAME_IRQS },
-		{ BYT_CSI_PORT_READY, 1 },
+		{ BYT_CSI_PORT_TIMEOUT + port_offset, 0x7ffff, 0x7ffff },
+		{ BYT_CSI_PORT_INIT + port_offset, 0, 0xffff },
+		{ BYT_CSI_PORT_SYNC + port_offset, 0x28282828, lane_timing_mask },
+		{ BYT_CSI_PORT_RX + port_offset, 0x04040404, lane_timing_mask },
+		{ BYT_CSI_ROUTE_A + port * sizeof(u32), 1, 0x3 },
+		{ BYT_CSI_ROUTE_MUX, port, 0x3 },
+		{ BYT_CSI_BACKEND_SELECT, 1, BIT(0) },
+		{ BYT_CSI_IRQ_EDGE, BYT_CSI_FRAME_IRQS, BYT_CSI_FRAME_IRQS },
+		{ BYT_CSI_IRQ_ENABLE, BYT_CSI_FRAME_IRQS, BYT_CSI_FRAME_IRQS },
+		{ BYT_CSI_IRQ_MASK, BYT_CSI_FRAME_IRQS, BYT_CSI_FRAME_IRQS },
+		{ BYT_CSI_PORT_READY + port_offset, 1, BIT(0) },
 	};
-	struct atomisp_byt_pm *pm = context;
-	u32 saved[ARRAY_SIZE(settings)], root_enable, status, receiver_status = 0;
+	u32 saved[ARRAY_SIZE(settings)], root_enable, status, receiver_before, receiver_after;
+	u32 phy_saved, phy_trial;
 	unsigned int index, touched = 0;
 	unsigned long deadline;
 	void __iomem *window;
 	int ret;
-	bool restored = true;
+	bool restored = true, phy_touched = false;
 
 	ret = byt_require_scp_reset(pm);
 	if (ret)
@@ -798,6 +833,9 @@ static int byt_observe_csi_frames(void *context, atomisp_reg_t *seen)
 	ret = byt_read_window_word(pm, BYT_ROOT_IRQ_ENABLE, &root_enable);
 	if (ret || root_enable)
 		return ret ? ret : -EBUSY;
+	ret = byt_read_config(pm, BYT_ISP_CSI_CONTROL, &phy_saved);
+	if (ret || phy_saved == U32_MAX)
+		return ret ? ret : -ENODATA;
 	window = ioremap(pm->window->start + BYT_CSI_PORT_READY,
 			 BYT_CSI_IRQ_ENABLE - BYT_CSI_PORT_READY + sizeof(u32));
 	if (!window)
@@ -813,12 +851,28 @@ static int byt_observe_csi_frames(void *context, atomisp_reg_t *seen)
 	}
 	for (index = 0; index < ARRAY_SIZE(saved); index++)
 		saved[index] = readl(window + settings[index].offset - BYT_CSI_PORT_READY);
+	receiver_before = readl(window + BYT_CSI_PORT_STATUS + port_offset - BYT_CSI_PORT_READY);
+	if (receiver_before == U32_MAX) {
+		ret = -ENODATA;
+		goto unmap;
+	}
+	if (trial->single_lane) {
+		phy_trial = (phy_saved & ~BYT_CSI_PHY_FIELDS) | single_lane_phy[port];
+		pci_info(pm->graphics, "AtomISP CSI port %u PHY lane fields %#x -> %#x\n",
+			 port, phy_saved & BYT_CSI_PHY_FIELDS, phy_trial & BYT_CSI_PHY_FIELDS);
+		phy_touched = true;
+		ret = byt_csi_phy_write_verify(pm, phy_trial);
+		if (ret)
+			goto restore;
+	}
 	for (index = 0; index < ARRAY_SIZE(saved); index++) {
 		void __iomem *reg = window + settings[index].offset - BYT_CSI_PORT_READY;
+		u32 value = (saved[index] & ~settings[index].mask) |
+			    (settings[index].value & settings[index].mask);
 
-		writel(settings[index].value, reg);
+		writel(value, reg);
 		touched++;
-		if (readl(reg) != settings[index].value) {
+		if (readl(reg) != value) {
 			ret = -EIO;
 			pci_err(pm->graphics, "AtomISP CSI setting at offset %#x failed readback\n",
 				settings[index].offset);
@@ -833,7 +887,7 @@ static int byt_observe_csi_frames(void *context, atomisp_reg_t *seen)
 
 	*seen = 0;
 	ret = 0;
-	pci_info(pm->graphics, "AtomISP CSI port 0 armed for frame boundaries\n");
+	pci_info(pm->graphics, "AtomISP CSI port %u armed for frame boundaries\n", port);
 	/* Keep ownership and the window while allowing the sensor's ACPI power calls. */
 	iosf_mbi_punit_release();
 	deadline = jiffies + msecs_to_jiffies(BYT_CSI_OBSERVE_MS);
@@ -847,9 +901,10 @@ static int byt_observe_csi_frames(void *context, atomisp_reg_t *seen)
 		usleep_range(500, 1000);
 	} while (time_before(jiffies, deadline));
 	iosf_mbi_punit_acquire();
-	receiver_status = readl(window + BYT_CSI_PORT_STATUS - BYT_CSI_PORT_READY);
-	pci_info(pm->graphics, "AtomISP CSI port 0 frame start=%u end=%u receiver status %#010x\n",
-		 !!(*seen & BYT_CSI_IRQ_SOF), !!(*seen & BYT_CSI_IRQ_EOF), receiver_status);
+	receiver_after = readl(window + BYT_CSI_PORT_STATUS + port_offset - BYT_CSI_PORT_READY);
+	pci_info(pm->graphics, "AtomISP CSI port %u frame start=%u end=%u receiver status %#010x -> %#010x\n",
+		 port, !!(*seen & BYT_CSI_IRQ_SOF), !!(*seen & BYT_CSI_IRQ_EOF),
+		 receiver_before, receiver_after);
 	if (!ret && *seen != BYT_CSI_FRAME_IRQS)
 		ret = -ENODATA;
 restore:
@@ -865,6 +920,8 @@ restore:
 	/* Only acknowledge the two event bits owned by this trial. */
 	writel(BYT_CSI_FRAME_IRQS, window + BYT_CSI_IRQ_CLEAR - BYT_CSI_PORT_READY);
 	readl(window + BYT_CSI_IRQ_STATUS - BYT_CSI_PORT_READY);
+	if (phy_touched && byt_csi_phy_write_verify(pm, phy_saved))
+		restored = false;
 	if (!restored) {
 		pm->model.state = ATOMISP_FAULT;
 		pci_err(pm->graphics, "AtomISP CSI frame-observer rollback unverified\n");
@@ -980,9 +1037,14 @@ int atomisp_byt_pm_read_mmu_bases(struct atomisp_byt_pm *pm)
 	return byt_probe_window(pm, &byt_mmu_base_ops, pm);
 }
 
-int atomisp_byt_pm_observe_csi(struct atomisp_byt_pm *pm)
+int atomisp_byt_pm_observe_csi(struct atomisp_byt_pm *pm, unsigned int port,
+			       bool single_lane)
 {
-	return byt_probe_window(pm, &byt_csi_frame_ops, pm);
+	struct byt_csi_trial trial = { .pm = pm, .port = port, .single_lane = single_lane };
+
+	if (port >= BYT_CSI_PORT_COUNT)
+		return -EINVAL;
+	return byt_probe_window(pm, &byt_csi_frame_ops, &trial);
 }
 
 static int byt_verify_fw_mapping(struct page **pages, const u8 *payload, bool run_firmware)

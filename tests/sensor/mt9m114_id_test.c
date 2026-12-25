@@ -15,6 +15,8 @@
 #define MT9M114_NEXT_STATE 0xdc00
 #define MT9M114_CURRENT_STATE 0xdc01
 #define MT9M114_COMMAND_STATUS 0xdc02
+#define MT9M114_PORT_OUTPUT_CONTROL 0xc984
+#define MT9M114_CONTINUOUS_CLOCK BIT(6)
 #define MT9M114_CHANGE_CONFIG 0x28
 #define MT9M114_STREAMING 0x31
 #define MT9M114_ENTER_STANDBY 0x50
@@ -169,7 +171,7 @@ static int mt9m114_set_state(struct i2c_client *client, u8 next, u8 expected)
 static int mt9m114_test_stream(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	u16 before, after, standby_counter, standby_later;
+	u16 before, after, standby_counter, standby_later, output;
 	int ret, stop;
 
 	ret = mt9m114_wait_command(client, false);
@@ -193,7 +195,15 @@ static int mt9m114_test_stream(struct i2c_client *client)
 	if (ret)
 		goto standby;
 
-	dev_info(dev, "sensor reported streaming state 0x31 in 640x480 RAW10 color-bar mode\n");
+	ret = mt9m114_read(client, MT9M114_PORT_OUTPUT_CONTROL, 2, &output);
+	if (ret)
+		goto standby;
+	if ((output & 0x7) != 1 || (output & MT9M114_CONTINUOUS_CLOCK)) {
+		ret = -EIO;
+		goto standby;
+	}
+	dev_info(dev, "sensor reported streaming state 0x31 in 640x480 RAW10 color-bar mode, port control %#06x\n",
+		 output);
 	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &before);
 	if (ret)
 		goto standby;

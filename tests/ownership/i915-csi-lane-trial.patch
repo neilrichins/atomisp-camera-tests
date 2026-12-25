@@ -1,0 +1,18 @@
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -914,7 +914,14 @@
+ 		ret = atomisp_byt_pm_trial_firmware(pm, device, true);
+ 	} else if (sysfs_streq(buffer, "observe-csi")) {
+ 		operation = "observe-csi";
+-		ret = atomisp_byt_pm_observe_csi(pm);
++		ret = atomisp_byt_pm_observe_csi(pm, 0, false);
++	} else if (!strncmp(buffer, "observe-csi-", sizeof("observe-csi-") - 1)) {
++		unsigned int port;
++
++		if (kstrtouint(buffer + sizeof("observe-csi-") - 1, 10, &port))
++			return -EINVAL;
++		operation = "observe-csi-lane";
++		ret = atomisp_byt_pm_observe_csi(pm, port, true);
+ 	} else {
+ 		return -EINVAL;
+ 	}

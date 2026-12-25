@@ -175,3 +175,9 @@ The firmware still consumed the stream-stop request without clearing its stage c
 Replace `trial-firmware-copy-vga` with `trial-firmware-copy-vga-pair` in the same supervised command. The test queues a second descriptor with independent frame storage only after the firmware returns and acknowledges the first. It checks both returned descriptor addresses and validates each frame's samples separately. The preview rows come from the first frame.
 
 On the same HP and kernel, both descriptors matched. Each frame contained 480 complete rows and 307,200 valid samples. The receiver reported `0x200`. The stage count again timed out during stream-stop, then firmware termination reported the expected idle state before cleanup.
+
+### Bounded 24-frame burst
+
+Replace `trial-firmware-copy-vga` with `trial-firmware-copy-vga-burst` in the same supervised command. The two descriptors alternate. The test validates each frame after its buffer is returned and refills both the frame's marker and descriptor before that buffer can be handed back to firmware. The `raw-copy burst completed` line reports the count and the elapsed time between the first and last descriptor acknowledgements.
+
+On the HP, all 24 descriptors returned in the expected order, and all 480 rows of each frame passed validation. The first and last acknowledgements were approximately 329 milliseconds apart. The receiver reported `0x200`. Stream-stop still timed out and firmware termination reached the expected idle state before the reset and register rollback.

@@ -38,6 +38,7 @@
 #define BYT_SCP_RESET BIT(0)
 #define BYT_SCP_START BIT(1)
 #define BYT_SCP_RUN BIT(3)
+#define BYT_PROCESSOR_IDLE BIT(5)
 #define BYT_SCP_INVALIDATE_ICACHE BIT(12)
 #define BYT_SCP_ENTRY_REGISTER 0x04
 #define BYT_SCP_ICACHE_REGISTER 0x14
@@ -74,6 +75,7 @@
 #define BYT_FW_INVALIDATE_TLB 0x5bf4
 #define BYT_FW_STATE 0x62ac
 #define BYT_FW_INITIALIZED 1
+#define BYT_FW_TERMINATED 0
 #define BYT_FW_START_TIMEOUT_US 500000
 #define BYT_FW_STOP_TIMEOUT_US 100000
 #define BYT_FW_HOST_COMM 0x4114
@@ -128,6 +130,8 @@
 #define BYT_FW_VGA_PREVIEW_HEIGHT 48
 #define BYT_FW_HOST_COMMAND_READY 1
 #define BYT_FW_HOST_COMMAND_DUMMY 2
+#define BYT_FW_HOST_COMMAND_TERMINATE 4
+#define BYT_FW_TERMINATE_TIMEOUT_US 200000
 #define BYT_FW_QUEUE_TIMEOUT_US 250000
 #define BYT_CSI_PORT_READY 0x80100
 #define BYT_CSI_PORT_STATUS 0x80104
@@ -554,6 +558,7 @@ struct byt_mmu_trial {
 	bool copy_frame;
 	bool copy_vga;
 	bool frame_returned;
+	bool stream_stop_consumed;
 	void __iomem *frame_receiver;
 	bool retain_pages;
 };
@@ -808,6 +813,7 @@ static int byt_fw_test_copy(struct byt_mmu_trial *trial, void __iomem *dmem,
 	if (stop) {
 		pci_err(pm->graphics, "AtomISP raw-copy stop event not consumed: %d\n", stop);
 	} else {
+		trial->stream_stop_consumed = true;
 		pci_info(pm->graphics, "AtomISP raw-copy stop event consumed\n");
 		stop = readl_poll_timeout(pipe + BYT_FW_COPY_STAGES, stages,
 					  stages == 0, 100, BYT_FW_QUEUE_TIMEOUT_US);
@@ -877,6 +883,48 @@ static int byt_test_buffer_handoff(struct byt_mmu_trial *trial, void __iomem *dm
 		pci_info(pm->graphics, "AtomISP firmware consumed the port 1 MIPI buffer-ready event (queue %u -> %u)\n",
 			 state->events.old_index, state->events.new_index);
 	return trial->copy_idle ? byt_fw_test_copy(trial, dmem, &state->events) : 0;
+}
+
+static int byt_fw_terminate_copy(struct atomisp_byt_pm *pm, void __iomem *ctrl,
+				 void __iomem *dmem, void __iomem *dma)
+{
+	void __iomem *isp;
+	u32 state, scalar_status, isp_status, dma_status;
+	int ret;
+
+	isp = ioremap(pm->window->start + BYT_ISP_STATUS_OFFSET, sizeof(u32));
+	if (!isp)
+		return -ENOMEM;
+	if (readl(dmem + BYT_FW_HOST_COMM) != BYT_FW_HOST_COMMAND_READY) {
+		ret = -EBUSY;
+		goto unmap;
+	}
+
+	writel(BYT_FW_HOST_COMMAND_TERMINATE, dmem + BYT_FW_HOST_COMM);
+	pci_info(pm->graphics, "AtomISP requested firmware termination before reset\n");
+	ret = readl_poll_timeout(dmem + BYT_FW_STATE, state,
+				 state == BYT_FW_TERMINATED || state == U32_MAX,
+				 100, BYT_FW_TERMINATE_TIMEOUT_US);
+	if (!ret && state != BYT_FW_TERMINATED)
+		ret = -EIO;
+	if (!ret)
+		ret = readl_poll_timeout(ctrl, scalar_status,
+					 scalar_status != U32_MAX && (scalar_status & BYT_PROCESSOR_IDLE),
+					 100, BYT_FW_TERMINATE_TIMEOUT_US);
+	if (!ret)
+		ret = readl_poll_timeout(isp, isp_status,
+					 isp_status != U32_MAX && (isp_status & BYT_PROCESSOR_IDLE),
+					 100, BYT_FW_TERMINATE_TIMEOUT_US);
+	if (!ret)
+		ret = readl_poll_timeout(dma, dma_status, (dma_status & 0xf) == BYT_DMA_COMMAND_IDLE,
+					 100, BYT_FW_TERMINATE_TIMEOUT_US);
+	pci_info(pm->graphics, "AtomISP firmware termination result %d, state=%#010x scalar=%#010x isp=%#010x dma=%#010x mailbox=%#010x\n",
+		 ret, state, readl(ctrl), readl(isp), readl(dma), readl(dmem + BYT_FW_HOST_COMM));
+unmap:
+	if (ret)
+		pci_err(pm->graphics, "AtomISP firmware termination incomplete; applying hardware reset (%d)\n", ret);
+	iounmap(isp);
+	return ret;
 }
 
 static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
@@ -960,6 +1008,12 @@ static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
 			pci_info(pm->graphics, "AtomISP scalar firmware reported initialized\n");
 		if (!ret && trial->buffer_handoff)
 			ret = byt_test_buffer_handoff(trial, dmem, &handoff);
+		if (trial->copy_vga && trial->frame_returned && trial->stream_stop_consumed) {
+			int terminate_ret = byt_fw_terminate_copy(pm, ctrl, dmem, dma);
+
+			if (!ret)
+				ret = terminate_ret;
+		}
 
 		writel(0, ctrl);
 		writel(BYT_SCP_RESET, ctrl);

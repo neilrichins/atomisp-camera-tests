@@ -93,3 +93,13 @@ The test holds the scalar processor at reset and bus mastering disabled. It read
 The Intel register map documents the command status as read-only and describes DMA command streams from the scalar processor and the ISP. The scratch trial does not issue a transfer or prove that the hardware walks the table. [Intel streaming monitor descriptions](https://www.intel.com/content/dam/www/public/us/en/documents/datasheets/atom-z36xxx-z37xxx-datasheet-vol-2-329518.pdf#page=778)
 
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, both units accepted the directory's page number and returned to zero. DMA command status was `0x00000001` before and after the trial. The register window also returned to its original state.
+
+## Firmware startup dry run
+
+Apply the [firmware-staging patch](i915-firmware-staging-trial.patch) after the scratch-mapping patch and rebuild both modules. Run the [firmware metadata check](../firmware/README.md) on a trusted local copy of `shisp_2400b0_v21.bin` for the supported release. Make the test copy available at `/lib/firmware/atomisp-camera-tests/shisp_2400b0_v21.bin` on the test system. Remove that copy after the trial. On the supervised test boot, issue `trial-firmware-staging` once after an acknowledged `start` power operation.
+
+The test allocates one directory, one second-level table, and 57 payload pages below 4 GiB. With the central processing unit (CPU), it checks every table entry, the copied payload, and the zero padding on the last page. After both memory management units (MMUs) accept the directory base, it saves, writes, reads back, and restores the six startup words at scalar processor data-memory offset `0x62b0`. These words include an image signal processor (ISP) virtual address of `0x39000` for the initialized data, 760 bytes of initialized data, and 25,644 bytes to clear. It restores both page-table bases and checks that the scalar processor still reports reset and direct memory access (DMA) is idle. [Linux firmware startup configuration](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/runtime/spctrl/interface/ia_css_spctrl_comm.h)
+
+Bus mastering stays disabled throughout. This test leaves firmware execution and device memory translation for a later trial.
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the 57-page firmware staging test passed. Both page-table base registers returned to zero, all six startup words matched their original values after restoration, and the register-window transaction restored PCI Command and its base address. The scalar processor status remained `0x000000a0` and DMA command status remained `0x00000001`.

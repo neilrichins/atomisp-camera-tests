@@ -1,0 +1,12 @@
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -906,6 +906,9 @@
+ 	} else if (sysfs_streq(buffer, "trial-scratch-mapping")) {
+ 		operation = "trial-scratch-mapping";
+ 		ret = atomisp_byt_pm_trial_scratch_mapping(pm);
++	} else if (sysfs_streq(buffer, "trial-firmware-staging")) {
++		operation = "trial-firmware-staging";
++		ret = atomisp_byt_pm_trial_firmware(pm, device);
+ 	} else {
+ 		return -EINVAL;
+ 	}

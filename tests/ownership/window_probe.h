@@ -23,6 +23,7 @@ int atomisp_probe_window(const struct atomisp_window_ops *ops, void *context,
 struct atomisp_mmu_base_ops {
 	atomisp_reg_t (*read)(void *context, unsigned int unit);
 	void (*write)(void *context, unsigned int unit, atomisp_reg_t value);
+	int (*check)(void *context);
 };
 
 int atomisp_probe_mmu_bases(const struct atomisp_mmu_base_ops *ops, void *context,

@@ -1,0 +1,12 @@
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -891,6 +891,9 @@
+ 	} else if (sysfs_streq(buffer, "resume")) {
+ 		operation = "resume";
+ 		ret = atomisp_byt_pm_resume(pm);
++	} else if (sysfs_streq(buffer, "inspect-config")) {
++		operation = "inspect-config";
++		ret = atomisp_byt_pm_inspect_config(pm);
+ 	} else {
+ 		return -EINVAL;
+ 	}

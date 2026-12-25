@@ -19,6 +19,7 @@
 #define BYT_ISP_ALT_ID 0x0f39
 #define BYT_ISP_CONFIG_PORT 0x1c
 #define BYT_ISP_CSI_CONTROL 0xe8
+#define BYT_IUNIT_CONTROL 0xfc
 #define BYT_PMC_ISP_POWER 0x39
 #define BYT_ISP_POWER_MASK 0x3
 #define BYT_ISP_STATUS_SHIFT 24
@@ -316,6 +317,48 @@ int atomisp_byt_pm_resume(struct atomisp_byt_pm *pm)
 	return transition(pm, ATOMISP_SUSPENDED, atomisp_resume);
 }
 
+static int byt_read_config(void *context, unsigned int offset, atomisp_reg_t *value)
+{
+	return iosf_mbi_read(BYT_ISP_CONFIG_PORT, MBI_REG_READ, offset, value);
+}
+
+int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm)
+{
+	u32 power, control, command, base;
+	int result = -EBUSY;
+
+	mutex_lock(&owner_lock);
+	if (owner != pm || !pm->child || pm->model.state != ATOMISP_ACTIVE)
+		goto unlock;
+	iosf_mbi_punit_acquire();
+	result = read_power(&power);
+	if (!result && !power_matches(power, BYT_ISP_POWER_ON)) {
+		pm->model.state = ATOMISP_FAULT;
+		result = -EIO;
+	}
+	if (!result) {
+		result = byt_check_identity(pm);
+		if (result)
+			pm->model.state = ATOMISP_FAULT;
+	}
+	if (!result)
+		result = byt_read_config(pm, BYT_IUNIT_CONTROL, &control);
+	if (!result) {
+		pci_info(pm->graphics, "AtomISP sideband IUNIT_CONTROL %#010x\n", control);
+		result = byt_read_config(pm, PCI_COMMAND, &command);
+	}
+	if (!result) {
+		pci_info(pm->graphics, "AtomISP sideband Command/Status %#010x\n", command);
+		result = byt_read_config(pm, PCI_BASE_ADDRESS_0, &base);
+	}
+	if (!result)
+		pci_info(pm->graphics, "AtomISP sideband base %#010x\n", base);
+	iosf_mbi_punit_release();
+unlock:
+	mutex_unlock(&owner_lock);
+	return result;
+}
+
 int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm)
 {
 	struct atomisp_power_handoff saved;
@@ -377,6 +420,7 @@ EXPORT_SYMBOL_GPL(atomisp_byt_pm_detach);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_start);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_suspend);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_resume);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_inspect_config);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_handoff);
 #else
 /* The standalone build check has no runtime owner. */

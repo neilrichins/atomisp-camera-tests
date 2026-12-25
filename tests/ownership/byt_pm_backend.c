@@ -32,6 +32,8 @@
 #define BYT_SCP_STATUS_OFFSET 0x10000
 #define BYT_SCP_STATUS_RESET 0x000000a0
 #define BYT_SCP_DMEM_BASE 0x300000
+#define BYT_DATA_MMU_BASE_REGISTER 0x70004
+#define BYT_ICACHE_MMU_BASE_REGISTER 0xa0004
 /* Software state in the validated shisp_2400b0_v21.bin release. */
 #define BYT_SCP_FW_STATE_OFFSET (BYT_SCP_DMEM_BASE + 0x62ac)
 
@@ -359,9 +361,8 @@ static int byt_read_status_word(void *context, atomisp_reg_t *value)
 	return ret;
 }
 
-static int byt_read_fw_state_word(void *context, atomisp_reg_t *value)
+static int byt_require_scp_reset(struct atomisp_byt_pm *pm)
 {
-	struct atomisp_byt_pm *pm = context;
 	u32 status;
 	int ret;
 
@@ -370,11 +371,40 @@ static int byt_read_fw_state_word(void *context, atomisp_reg_t *value)
 		return ret;
 	pci_info(pm->graphics, "AtomISP scalar processor status %#010x\n", status);
 	/* Only proceed from the documented reset value, with RUN and START clear. */
-	if (status != BYT_SCP_STATUS_RESET)
-		return -EBUSY;
+	return status == BYT_SCP_STATUS_RESET ? 0 : -EBUSY;
+}
+
+static int byt_read_fw_state_word(void *context, atomisp_reg_t *value)
+{
+	struct atomisp_byt_pm *pm = context;
+	int ret;
+
+	ret = byt_require_scp_reset(pm);
+	if (ret)
+		return ret;
 	ret = byt_read_window_word(pm, BYT_SCP_FW_STATE_OFFSET, value);
 	if (!ret)
 		pci_info(pm->graphics, "AtomISP firmware state read returned %#010x\n", *value);
+	return ret;
+}
+
+static int byt_read_mmu_bases(void *context, atomisp_reg_t *icache_base)
+{
+	struct atomisp_byt_pm *pm = context;
+	u32 data_base;
+	int ret;
+
+	ret = byt_require_scp_reset(pm);
+	if (ret)
+		return ret;
+	ret = byt_read_window_word(pm, BYT_DATA_MMU_BASE_REGISTER, &data_base);
+	if (ret)
+		return ret;
+	ret = byt_read_window_word(pm, BYT_ICACHE_MMU_BASE_REGISTER, icache_base);
+	if (!ret)
+		/* Report reset-state comparisons without exposing host page numbers. */
+		pci_info(pm->graphics, "AtomISP MMU page-table bases: data zero=%u, instruction cache zero=%u\n",
+			 data_base == 0, *icache_base == 0);
 	return ret;
 }
 
@@ -388,6 +418,12 @@ static const struct atomisp_window_ops byt_fw_state_ops = {
 	.read_config = byt_read_config,
 	.write_config = byt_write_config,
 	.read_status = byt_read_fw_state_word,
+};
+
+static const struct atomisp_window_ops byt_mmu_base_ops = {
+	.read_config = byt_read_config,
+	.write_config = byt_write_config,
+	.read_status = byt_read_mmu_bases,
 };
 
 int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm)
@@ -482,6 +518,11 @@ int atomisp_byt_pm_read_fw_state(struct atomisp_byt_pm *pm)
 	return byt_probe_window(pm, &byt_fw_state_ops);
 }
 
+int atomisp_byt_pm_read_mmu_bases(struct atomisp_byt_pm *pm)
+{
+	return byt_probe_window(pm, &byt_mmu_base_ops);
+}
+
 int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm)
 {
 	struct atomisp_power_handoff saved;
@@ -545,6 +586,7 @@ EXPORT_SYMBOL_GPL(atomisp_byt_pm_suspend);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_resume);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_status);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_fw_state);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_mmu_bases);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_inspect_config);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_handoff);
 #else

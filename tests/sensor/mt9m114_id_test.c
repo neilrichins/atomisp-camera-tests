@@ -17,6 +17,9 @@
 #define MT9M114_COMMAND_STATUS 0xdc02
 #define MT9M114_PORT_OUTPUT_CONTROL 0xc984
 #define MT9M114_CONTINUOUS_CLOCK BIT(6)
+#define MT9M114_OUTPUT_WIDTH 0xc868
+#define MT9M114_OUTPUT_HEIGHT 0xc86a
+#define MT9M114_SMALL_SIZE 48
 #define MT9M114_CHANGE_CONFIG 0x28
 #define MT9M114_STREAMING 0x31
 #define MT9M114_ENTER_STANDBY 0x50
@@ -29,6 +32,10 @@ MODULE_PARM_DESC(reset_gpio, "Pulse the sole firmware GPIO when verified as acti
 static bool stream_test;
 module_param(stream_test, bool, 0444);
 MODULE_PARM_DESC(stream_test, "Run a bounded RAW10 color-bar and frame heartbeat test");
+
+static bool small_frame;
+module_param(small_frame, bool, 0444);
+MODULE_PARM_DESC(small_frame, "Use a 48 x 48 crop in the bounded stream test");
 
 struct mt9m114_test_register {
 	u16 reg;
@@ -170,8 +177,20 @@ static int mt9m114_set_state(struct i2c_client *client, u8 next, u8 expected)
 
 static int mt9m114_test_stream(struct i2c_client *client)
 {
+	static const struct mt9m114_test_register crop[] = {
+		{ 0xc858, MT9M114_SMALL_SIZE, 2 },
+		{ 0xc85a, MT9M114_SMALL_SIZE, 2 },
+		{ MT9M114_OUTPUT_WIDTH, MT9M114_SMALL_SIZE, 2 },
+		{ MT9M114_OUTPUT_HEIGHT, MT9M114_SMALL_SIZE, 2 },
+		{ 0xc914, 0, 2 }, { 0xc916, 0, 2 },
+		{ 0xc918, MT9M114_SMALL_SIZE - 1, 2 },
+		{ 0xc91a, MT9M114_SMALL_SIZE - 1, 2 },
+		{ 0xc91c, 0, 2 }, { 0xc91e, 0, 2 },
+		{ 0xc920, MT9M114_SMALL_SIZE / 5 - 1, 2 },
+		{ 0xc922, MT9M114_SMALL_SIZE / 5 - 1, 2 },
+	};
 	struct device *dev = &client->dev;
-	u16 before, after, standby_counter, standby_later, output;
+	u16 before, after, standby_counter, standby_later, output, width, height;
 	int ret, stop;
 
 	ret = mt9m114_wait_command(client, false);
@@ -184,6 +203,13 @@ static int mt9m114_test_stream(struct i2c_client *client)
 		if (ret) {
 			dev_err(dev, "RAW10 setup write failed at %#06x (%d)\n", entry->reg, ret);
 			goto standby;
+		}
+	}
+	if (small_frame) {
+		for (unsigned int index = 0; index < ARRAY_SIZE(crop); index++) {
+			ret = mt9m114_write(client, crop[index].reg, crop[index].width, crop[index].value);
+			if (ret)
+				goto standby;
 		}
 	}
 	/* Program the documented solid color bars before issuing Change-Config. */
@@ -202,8 +228,18 @@ static int mt9m114_test_stream(struct i2c_client *client)
 		ret = -EIO;
 		goto standby;
 	}
-	dev_info(dev, "sensor reported streaming state 0x31 in 640x480 RAW10 color-bar mode, port control %#06x\n",
-		 output);
+	ret = mt9m114_read(client, MT9M114_OUTPUT_WIDTH, 2, &width);
+	if (!ret)
+		ret = mt9m114_read(client, MT9M114_OUTPUT_HEIGHT, 2, &height);
+	if (ret)
+		goto standby;
+	if (width != (small_frame ? MT9M114_SMALL_SIZE : 640) ||
+	    height != (small_frame ? MT9M114_SMALL_SIZE : 480)) {
+		ret = -EIO;
+		goto standby;
+	}
+	dev_info(dev, "sensor reported streaming state 0x31 in %ux%u RAW10 color-bar mode, port control %#06x\n",
+		 width, height, output);
 	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &before);
 	if (ret)
 		goto standby;

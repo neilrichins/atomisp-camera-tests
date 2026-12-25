@@ -34,5 +34,7 @@ On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the sensor reported stre
 
 The test verifies the serial output mode and noncontinuous clock with sensor register readback. [Linux sensor output setup](https://github.com/torvalds/linux/blob/19ccdec18fd37b0d8444f1eccf231f2e344450a2/drivers/media/i2c/mt9m114.c)
 
+Set `small_frame=1` with `stream_test=1` to use a 48 × 48 crop of the legacy RAW10 mode for the on-chip capture-buffer test. The test verifies the width and height in the sensor registers after the stream starts. On HP board `815D`, the sensor reported the requested dimensions, its heartbeat advanced, and it returned to standby and then `D3hot`.
+
 - [Upstream sensor chip-ID check](https://github.com/torvalds/linux/blob/v7.2/drivers/media/i2c/mt9m114.c)
 - [Legacy sensor reset sequence](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/atomisp-mt9m114.c)

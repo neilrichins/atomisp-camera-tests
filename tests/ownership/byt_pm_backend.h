@@ -41,6 +41,9 @@ enum atomisp_fw_trial {
 	ATOMISP_FW_START,
 	ATOMISP_FW_BUFFER_HANDOFF,
 	ATOMISP_FW_OUTPUT_QUEUE,
+	ATOMISP_FW_COPY_IDLE,
+	ATOMISP_FW_COPY_FRAME,
+	ATOMISP_FW_COPY_VGA,
 };
 
 int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,

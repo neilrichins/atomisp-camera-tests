@@ -62,6 +62,12 @@
 #define BYT_FW_BSS_SIZE 25644
 #define BYT_FW_PAGES DIV_ROUND_UP(BYT_FW_PAYLOAD_SIZE, SZ_4K)
 #define BYT_FW_GROUP_ADDRESS ((BYT_FW_PAGES + 1) * SZ_4K)
+#define BYT_FW_GROUP_DMEM 0x4208
+#define BYT_FW_COPY_PIPE_OFFSET 440
+#define BYT_FW_COPY_STAGES 40
+#define BYT_FW_COPY_RUNNING 44
+#define BYT_FW_COPY_STAGE_OFFSET 2048
+#define BYT_FW_COPY_STAGE_ADDRESS (BYT_FW_GROUP_ADDRESS + BYT_FW_COPY_STAGE_OFFSET)
 #define BYT_FW_ENTRY 0x453
 #define BYT_FW_PER_FRAME 0x41f0
 #define BYT_FW_QUEUES_READY 0x410c
@@ -80,7 +86,7 @@
 #define BYT_FW_PSYS_QUEUE_SIZE 13
 #define BYT_FW_MIPI_FRAME_PORT1 (BYT_FW_HOST_COMM + 132)
 #define BYT_FW_MIPI_METADATA_PORT1 (BYT_FW_HOST_COMM + 156)
-#define BYT_FW_MIPI_COUNT (BYT_FW_HOST_COMM + 176)
+#define BYT_FW_MIPI_COUNT (BYT_FW_HOST_COMM + 172)
 #define BYT_FW_MIPI_BUFFER_ADDRESS (BYT_FW_GROUP_ADDRESS + SZ_4K)
 #define BYT_FW_MIPI_BUFFER_PAGES 2
 #define BYT_FW_MIPI_READY_EVENT 0x05010100U
@@ -95,6 +101,31 @@
 #define BYT_FW_OUTPUT_FRAME_PAGES 3
 #define BYT_FW_OUTPUT_PAGES (1 + BYT_FW_OUTPUT_FRAME_PAGES)
 #define BYT_FW_OUTPUT_MARKER 0xa5
+#define BYT_FW_COPY_INPUT_ADDRESS (BYT_FW_OUTPUT_FRAME_ADDRESS + BYT_FW_OUTPUT_FRAME_PAGES * SZ_4K)
+#define BYT_FW_COPY_INPUT_COUNT 2
+#define BYT_FW_COPY_INPUT_PAGES (BYT_FW_COPY_INPUT_COUNT * BYT_FW_MIPI_BUFFER_PAGES)
+#define BYT_FW_COPY_INPUT_EVENT 0x05010200U
+#define BYT_FW_COPY_START_EVENT 0x03000000U
+#define BYT_FW_COPY_STOP_EVENT 0x04000000U
+#define BYT_FW_COPY_EVENT_DRAINED 0x02000000U
+#define BYT_FW_COPY_OUTPUT_DRAINED 0x01000200U
+#define BYT_FW_RETURN_OUTPUT_DESC (BYT_FW_HOST_QUEUE + 1128)
+#define BYT_FW_RETURN_OUTPUT_ELEMENTS (BYT_FW_HOST_QUEUE + 1304)
+#define BYT_FW_RETURN_EVENT_DESC (BYT_FW_HOST_QUEUE + 1816)
+#define BYT_FW_RETURN_EVENT_ELEMENTS (BYT_FW_HOST_QUEUE + 1820)
+#define BYT_FW_COPY_FRAME_MS 1400
+#define BYT_FW_COPY_FRAME_WIDTH 48
+#define BYT_FW_COPY_FRAME_HEIGHT 48
+#define BYT_FW_COPY_FRAME_STRIDE 256
+#define BYT_FW_VGA_WIDTH 640
+#define BYT_FW_VGA_HEIGHT 480
+#define BYT_FW_VGA_STRIDE (BYT_FW_VGA_WIDTH * 2)
+#define BYT_FW_VGA_FRAME_PAGES DIV_ROUND_UP(BYT_FW_VGA_HEIGHT * BYT_FW_VGA_STRIDE, SZ_4K)
+/* Native packet layout needs 98 pages at this resolution. Leave room for extra packets. */
+#define BYT_FW_VGA_INPUT_BUFFER_PAGES 128
+#define BYT_FW_VGA_INPUT_ADDRESS (BYT_FW_OUTPUT_FRAME_ADDRESS + BYT_FW_VGA_FRAME_PAGES * SZ_4K)
+#define BYT_FW_VGA_PREVIEW_WIDTH 64
+#define BYT_FW_VGA_PREVIEW_HEIGHT 48
 #define BYT_FW_HOST_COMMAND_READY 1
 #define BYT_FW_HOST_COMMAND_DUMMY 2
 #define BYT_FW_QUEUE_TIMEOUT_US 250000
@@ -519,6 +550,11 @@ struct byt_mmu_trial {
 	bool run_firmware;
 	bool buffer_handoff;
 	bool output_queue;
+	bool copy_idle;
+	bool copy_frame;
+	bool copy_vga;
+	bool frame_returned;
+	void __iomem *frame_receiver;
 	bool retain_pages;
 };
 
@@ -558,13 +594,18 @@ static int byt_verify_command(struct atomisp_byt_pm *pm, u32 command)
 
 static const u32 byt_handoff_offsets[] = {
 	BYT_FW_HOST_COMM, BYT_FW_ISP_STARTED, BYT_FW_SLEEP_MODE, BYT_FW_STOP_COPY_PREVIEW,
-	BYT_FW_MIPI_FRAME_PORT1, BYT_FW_MIPI_METADATA_PORT1, BYT_FW_MIPI_COUNT,
+	BYT_FW_MIPI_FRAME_PORT1, BYT_FW_MIPI_FRAME_PORT1 + sizeof(u32),
+	BYT_FW_MIPI_METADATA_PORT1, BYT_FW_MIPI_COUNT,
+};
+
+struct byt_fw_ring_entry {
+	void __iomem *address;
+	u32 saved;
 };
 
 struct byt_fw_ring_state {
 	u32 descriptor;
-	u32 saved_entry;
-	void __iomem *entry;
+	struct byt_fw_ring_entry entries[BYT_FW_PSYS_QUEUE_SIZE];
 	u8 old_index;
 	u8 new_index;
 };
@@ -573,6 +614,8 @@ struct byt_handoff_state {
 	u32 saved[ARRAY_SIZE(byt_handoff_offsets)];
 	struct byt_fw_ring_state events;
 	struct byt_fw_ring_state output;
+	u32 return_event_desc;
+	u32 return_output_desc;
 };
 
 static int byt_fw_enqueue(void __iomem *desc, void __iomem *elements, u8 capacity,
@@ -581,17 +624,21 @@ static int byt_fw_enqueue(void __iomem *desc, void __iomem *elements, u8 capacit
 	u8 size = readb(desc);
 	u8 start = readb(desc + 2);
 	u8 end = readb(desc + 3);
+	void __iomem *entry;
 
 	/* Firmware initializes the descriptor. Only the producer end is host-owned. */
 	if (size != capacity || start != end || end >= size)
 		return -EPROTO;
-
 	ring->old_index = end;
 	ring->new_index = (end + 1) % size;
-	ring->entry = elements + end * sizeof(u32);
-	ring->saved_entry = readl(ring->entry);
-	writel(value, ring->entry);
-	if (readl(ring->entry) != value)
+	entry = elements + end * sizeof(u32);
+	/* Keep the pre-trial value only once when the event queue wraps. */
+	if (!ring->entries[end].address) {
+		ring->entries[end].address = entry;
+		ring->entries[end].saved = readl(entry);
+	}
+	writel(value, entry);
+	if (readl(entry) != value)
 		return -EIO;
 	writeb(ring->new_index, desc + 3);
 	return readb(desc + 3) == ring->new_index ? 0 : -EIO;
@@ -601,22 +648,191 @@ static bool byt_fw_restore_ring(void __iomem *desc, const struct byt_fw_ring_sta
 {
 	bool restored = true;
 
-	if (ring->entry) {
-		writel(ring->saved_entry, ring->entry);
-		restored = readl(ring->entry) == ring->saved_entry;
+	for (unsigned int index = ARRAY_SIZE(ring->entries); index; index--) {
+		const struct byt_fw_ring_entry *entry = &ring->entries[index - 1];
+
+		if (!entry->address)
+			continue;
+		writel(entry->saved, entry->address);
+		restored &= readl(entry->address) == entry->saved;
 	}
 	writel(ring->descriptor, desc);
 	return (readl(desc) == ring->descriptor) && restored;
 }
 
-static int byt_test_buffer_handoff(struct atomisp_byt_pm *pm, void __iomem *dmem,
-				   struct byt_handoff_state *state, bool output_queue)
+static int byt_fw_notify(void __iomem *dmem, struct byt_fw_ring_state *events, u32 event)
 {
-	u32 values[] = {
-		BYT_FW_HOST_COMMAND_READY, 0, 0, 0,
-		output_queue ? 0 : BYT_FW_MIPI_BUFFER_ADDRESS, 0, output_queue ? 0 : 1,
-	};
 	u8 consumed;
+	int ret;
+
+	ret = byt_fw_enqueue(dmem + BYT_FW_PSYS_DESC, dmem + BYT_FW_PSYS_ELEMENTS,
+			     BYT_FW_PSYS_QUEUE_SIZE, event, events);
+	if (ret)
+		return ret;
+	ret = readb_poll_timeout(dmem + BYT_FW_PSYS_DESC + 2, consumed,
+				 consumed == events->new_index || consumed == U8_MAX,
+				 100, BYT_FW_QUEUE_TIMEOUT_US);
+	return ret ? ret : (consumed == events->new_index ? 0 : -EIO);
+}
+
+static int byt_fw_dequeue(void __iomem *desc, void __iomem *elements, u8 capacity, u32 *value)
+{
+	u8 size = readb(desc);
+	u8 start = readb(desc + 2);
+	u8 end = readb(desc + 3);
+
+	if (size != capacity || start >= size || end >= size)
+		return -EPROTO;
+	if (start == end)
+		return -EAGAIN;
+	*value = readl(elements + start * sizeof(u32));
+	start = (start + 1) % size;
+	writeb(start, desc + 2);
+	return readb(desc + 2) == start ? 0 : -EIO;
+}
+
+/* Read-only snapshots of ISP2400 port 1, capture B, acquisition and queue state. */
+static void byt_fw_trace_copy(struct byt_mmu_trial *trial, void __iomem *dmem, const char *point)
+{
+	void __iomem *rx = trial->frame_receiver;
+
+	pci_info(trial->pm->graphics,
+		 "AtomISP raw-copy trace %s: receiver=%#x capture=%u/%u capture_ack=%#010x/%#010x acquisition=%u/%u acquisition_ack=%#010x ctrl=%#010x output=%u/%u returned=%u/%u\n",
+		 point, readl(rx + 0x0204), readl(rx + 0x2024), readl(rx + 0x2028),
+		 readl(rx + 0x2034), readl(rx + 0x2038), readl(rx + 0x4010),
+		 readl(rx + 0x4014), readl(rx + 0x4020), readl(rx + 0x9044),
+		 readb(dmem + BYT_FW_OUTPUT_DESC + 2), readb(dmem + BYT_FW_OUTPUT_DESC + 3),
+		 readb(dmem + BYT_FW_RETURN_OUTPUT_DESC + 2),
+		 readb(dmem + BYT_FW_RETURN_OUTPUT_DESC + 3));
+}
+
+static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem,
+				 struct byt_fw_ring_state *events)
+{
+	struct atomisp_byt_pm *pm = trial->pm;
+	unsigned long deadline = jiffies + msecs_to_jiffies(BYT_FW_COPY_FRAME_MS);
+	unsigned long next_snapshot = jiffies;
+	unsigned int count = 0, timer_events = 0;
+	u32 previous_packets = U32_MAX, previous_status = U32_MAX;
+	u32 event, descriptor;
+	bool frame_event = false;
+	int ret;
+
+	pci_info(pm->graphics, "AtomISP raw-copy receiver ready for the bounded sensor test\n");
+	/* Allow the sensor module's ACPI power transitions while the ISP owns the window. */
+	iosf_mbi_punit_release();
+	do {
+		if (time_after_eq(jiffies, next_snapshot)) {
+			u32 packets = readl(trial->frame_receiver + 0x2028);
+			u32 status = readl(trial->frame_receiver + 0x0204);
+
+			if (packets != previous_packets || status != previous_status)
+				byt_fw_trace_copy(trial, dmem, "activity");
+			previous_packets = packets;
+			previous_status = status;
+			next_snapshot = jiffies + msecs_to_jiffies(20);
+		}
+		ret = byt_fw_dequeue(dmem + BYT_FW_RETURN_EVENT_DESC,
+				     dmem + BYT_FW_RETURN_EVENT_ELEMENTS, 26, &event);
+		if (!ret) {
+			u8 event_type = event & 0xff;
+
+			count++;
+			if (event_type == 12)
+				timer_events++;
+			else
+				pci_info(pm->graphics, "AtomISP raw-copy received firmware event %#010x\n", event);
+			ret = byt_fw_notify(dmem, events, BYT_FW_COPY_EVENT_DRAINED);
+			if (ret)
+				break;
+			if (event_type == 13)
+				byt_fw_trace_copy(trial, dmem, "end-of-frame");
+			frame_event |= event_type == 0;
+		} else if (ret != -EAGAIN) {
+			break;
+		}
+		if (frame_event) {
+			ret = byt_fw_dequeue(dmem + BYT_FW_RETURN_OUTPUT_DESC,
+					     dmem + BYT_FW_RETURN_OUTPUT_ELEMENTS, 19, &descriptor);
+			if (ret != -EAGAIN) {
+				if (!ret && descriptor != BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS)
+					ret = -EPROTO;
+				if (!ret) {
+					trial->frame_returned = true;
+					ret = byt_fw_notify(dmem, events, BYT_FW_COPY_OUTPUT_DRAINED);
+				}
+				pci_info(pm->graphics, "AtomISP raw-copy returned output descriptor, matched=%u\n",
+					 trial->frame_returned);
+				break;
+			}
+		}
+		ret = -ETIMEDOUT;
+		usleep_range(500, 1000);
+	} while (time_before(jiffies, deadline));
+	iosf_mbi_punit_acquire();
+	byt_fw_trace_copy(trial, dmem, "before-stop");
+	pci_info(pm->graphics, "AtomISP raw-copy wait result %d, events=%u timers=%u, output consumer=%u\n",
+		 ret, count, timer_events, readb(dmem + BYT_FW_OUTPUT_DESC + 2));
+	return ret;
+}
+
+static int byt_fw_test_copy(struct byt_mmu_trial *trial, void __iomem *dmem,
+			    struct byt_fw_ring_state *events)
+{
+	struct atomisp_byt_pm *pm = trial->pm;
+	void __iomem *pipe = dmem + BYT_FW_GROUP_DMEM + BYT_FW_COPY_PIPE_OFFSET;
+	u32 started, stages, running;
+	int ret, stop;
+
+	ret = byt_fw_notify(dmem, events, BYT_FW_COPY_INPUT_EVENT);
+	if (ret)
+		return ret;
+	ret = byt_fw_notify(dmem, events, BYT_FW_COPY_START_EVENT);
+	if (ret) {
+		pci_err(pm->graphics, "AtomISP raw-copy start event was not verified: %d\n", ret);
+		return ret;
+	}
+	ret = readl_poll_timeout(dmem + BYT_FW_ISP_STARTED, started,
+				 started == 1 || started == U32_MAX, 100, BYT_FW_QUEUE_TIMEOUT_US);
+	if (!ret && started != 1)
+		ret = -EIO;
+	stages = readl(pipe + BYT_FW_COPY_STAGES);
+	running = readl(pipe + BYT_FW_COPY_RUNNING);
+	pci_info(pm->graphics, "AtomISP raw-copy start event consumed, started=%#x stages=%u running=%u, output consumer=%u\n",
+		 started, stages, running, readb(dmem + BYT_FW_OUTPUT_DESC + 2));
+	if (!ret && stages != 1)
+		ret = -EPROTO;
+	if (!ret && trial->copy_frame)
+		ret = byt_fw_wait_for_frame(trial, dmem, events);
+	stop = byt_fw_notify(dmem, events, BYT_FW_COPY_STOP_EVENT);
+	if (stop) {
+		pci_err(pm->graphics, "AtomISP raw-copy stop event not consumed: %d\n", stop);
+	} else {
+		pci_info(pm->graphics, "AtomISP raw-copy stop event consumed\n");
+		stop = readl_poll_timeout(pipe + BYT_FW_COPY_STAGES, stages,
+					  stages == 0, 100, BYT_FW_QUEUE_TIMEOUT_US);
+		if (stop)
+			pci_err(pm->graphics, "AtomISP raw-copy stage count stayed at %u: %d\n", stages, stop);
+		else
+			pci_info(pm->graphics, "AtomISP raw-copy stop event consumed and stage count cleared\n");
+	}
+	return ret ? ret : stop;
+}
+
+static int byt_test_buffer_handoff(struct byt_mmu_trial *trial, void __iomem *dmem,
+				   struct byt_handoff_state *state)
+{
+	struct atomisp_byt_pm *pm = trial->pm;
+	const bool output_queue = trial->output_queue;
+	u32 input = trial->copy_vga ? BYT_FW_VGA_INPUT_ADDRESS : BYT_FW_COPY_INPUT_ADDRESS;
+	u32 input_pages = trial->copy_vga ? BYT_FW_VGA_INPUT_BUFFER_PAGES : BYT_FW_MIPI_BUFFER_PAGES;
+	const u32 values[] = {
+		BYT_FW_HOST_COMMAND_READY, 0, 0, 0,
+		trial->copy_idle ? input :
+				  (output_queue ? 0 : BYT_FW_MIPI_BUFFER_ADDRESS),
+		trial->copy_idle ? input + input_pages * SZ_4K : 0,
+		0, trial->copy_idle ? BYT_FW_COPY_INPUT_COUNT : (output_queue ? 0 : 1),
+	};
 	u32 response;
 	int ret;
 
@@ -647,27 +863,20 @@ static int byt_test_buffer_handoff(struct atomisp_byt_pm *pm, void __iomem *dmem
 			return ret;
 		}
 	}
-	ret = byt_fw_enqueue(dmem + BYT_FW_PSYS_DESC, dmem + BYT_FW_PSYS_ELEMENTS,
-			     BYT_FW_PSYS_QUEUE_SIZE,
-			     output_queue ? BYT_FW_OUTPUT_EVENT : BYT_FW_MIPI_READY_EVENT,
-			     &state->events);
+	ret = byt_fw_notify(dmem, &state->events,
+			    output_queue ? BYT_FW_OUTPUT_EVENT : BYT_FW_MIPI_READY_EVENT);
 	if (ret) {
 		pci_err(pm->graphics, "AtomISP event enqueue failed: %d\n", ret);
 		return ret;
 	}
-	ret = readb_poll_timeout(dmem + BYT_FW_PSYS_DESC + 2, consumed,
-				 consumed == state->events.new_index || consumed == U8_MAX,
-				 100, BYT_FW_QUEUE_TIMEOUT_US);
-	if (ret || consumed != state->events.new_index)
-		return ret ? ret : -EIO;
 	if (output_queue)
 		pci_info(pm->graphics, "AtomISP firmware consumed the output-buffer event (event queue %u -> %u, output queue %u -> %u)\n",
-			 state->events.old_index, consumed, state->output.old_index,
+			 state->events.old_index, state->events.new_index, state->output.old_index,
 			 readb(dmem + BYT_FW_OUTPUT_DESC + 2));
 	else
 		pci_info(pm->graphics, "AtomISP firmware consumed the port 1 MIPI buffer-ready event (queue %u -> %u)\n",
-			 state->events.old_index, consumed);
-	return 0;
+			 state->events.old_index, state->events.new_index);
+	return trial->copy_idle ? byt_fw_test_copy(trial, dmem, &state->events) : 0;
 }
 
 static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
@@ -710,6 +919,10 @@ static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
 		handoff.events.descriptor = readl(dmem + BYT_FW_PSYS_DESC);
 		if (trial->output_queue)
 			handoff.output.descriptor = readl(dmem + BYT_FW_OUTPUT_DESC);
+		if (trial->copy_frame) {
+			handoff.return_event_desc = readl(dmem + BYT_FW_RETURN_EVENT_DESC);
+			handoff.return_output_desc = readl(dmem + BYT_FW_RETURN_OUTPUT_DESC);
+		}
 	}
 	for (index = 0; index < ARRAY_SIZE(saved); index++)
 		saved[index] = readl(dmem + dmem_offsets[index]);
@@ -746,7 +959,7 @@ static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
 		if (!ret)
 			pci_info(pm->graphics, "AtomISP scalar firmware reported initialized\n");
 		if (!ret && trial->buffer_handoff)
-			ret = byt_test_buffer_handoff(pm, dmem, &handoff, trial->output_queue);
+			ret = byt_test_buffer_handoff(trial, dmem, &handoff);
 
 		writel(0, ctrl);
 		writel(BYT_SCP_RESET, ctrl);
@@ -790,6 +1003,12 @@ restore:
 		restored &= byt_fw_restore_ring(dmem + BYT_FW_PSYS_DESC, &handoff.events);
 		if (trial->output_queue)
 			restored &= byt_fw_restore_ring(dmem + BYT_FW_OUTPUT_DESC, &handoff.output);
+		if (trial->copy_frame) {
+			writel(handoff.return_event_desc, dmem + BYT_FW_RETURN_EVENT_DESC);
+			writel(handoff.return_output_desc, dmem + BYT_FW_RETURN_OUTPUT_DESC);
+			restored &= readl(dmem + BYT_FW_RETURN_EVENT_DESC) == handoff.return_event_desc;
+			restored &= readl(dmem + BYT_FW_RETURN_OUTPUT_DESC) == handoff.return_output_desc;
+		}
 	}
 	if (!restored) {
 		trial->retain_pages = true;
@@ -808,6 +1027,138 @@ unmap:
 		iounmap(dmem);
 	if (ctrl)
 		iounmap(ctrl);
+	return ret;
+}
+
+static int byt_csi_phy_write_verify(struct atomisp_byt_pm *pm, u32 value);
+
+/* The ISP2400 input-buffer geometry and its mirrored controller registers. */
+static const struct {
+	u32 offset;
+	u32 value;
+	u32 mask;
+} byt_copy_receiver_settings[] = {
+	{ 0x81004, 0, U32_MAX }, { 0x81008, 32, U32_MAX }, { 0x8100c, 6, U32_MAX },
+	{ 0x82004, 192, U32_MAX }, { 0x82008, 16, U32_MAX }, { 0x8200c, 3, U32_MAX },
+	{ 0x83004, 240, U32_MAX }, { 0x83008, 32, U32_MAX }, { 0x8300c, 3, U32_MAX },
+	{ 0x84000, 336, U32_MAX }, { 0x84004, 24, U32_MAX }, { 0x84008, 2, U32_MAX },
+	{ 0x89000, 0, U32_MAX }, { 0x89004, 192, U32_MAX }, { 0x89008, 240, U32_MAX },
+	{ 0x8900c, 32, U32_MAX }, { 0x89010, 16, U32_MAX }, { 0x89014, 32, U32_MAX },
+	{ 0x89018, 6, U32_MAX }, { 0x8901c, 3, U32_MAX }, { 0x89020, 3, U32_MAX },
+	{ 0x89024, 336, U32_MAX }, { 0x89028, 24, U32_MAX }, { 0x8902c, 2, U32_MAX },
+	{ 0x89058, 0, BIT(0) },
+	{ BYT_CSI_ROUTE_A + 4, 2, 0x3 },
+	{ BYT_CSI_ROUTE_MUX, 3, 0x3 },
+	{ BYT_CSI_BACKEND_SELECT, 1, BIT(0) },
+	{ BYT_CSI_PORT_TIMEOUT + BYT_CSI_PORT_STRIDE, 0x7ffff, 0x7ffff },
+	{ BYT_CSI_PORT_INIT + BYT_CSI_PORT_STRIDE, 0, 0xffff },
+	{ BYT_CSI_PORT_SYNC + BYT_CSI_PORT_STRIDE, 0x28, BYT_CSI_LANE_TIMING_MASK },
+	{ BYT_CSI_PORT_RX + BYT_CSI_PORT_STRIDE, 0x04, BYT_CSI_LANE_TIMING_MASK },
+	{ BYT_CSI_PORT_READY + BYT_CSI_PORT_STRIDE, 1, BIT(0) },
+};
+
+static void byt_copy_reset_receiver(void __iomem *receiver)
+{
+	/* ISP2400 capture A/B/C, acquisition, and input-controller INIT strobes. */
+	const u32 init[] = { 0x1010, 0x2010, 0x3010, 0x400c, 0x9030 };
+
+	for (unsigned int index = 0; index < ARRAY_SIZE(init); index++)
+		writel(1, receiver + init[index]);
+	readl(receiver + 0x9044);
+}
+
+static int byt_start_firmware_with_receiver(struct byt_mmu_trial *trial, bool *retain_bases)
+{
+	struct atomisp_byt_pm *pm = trial->pm;
+	const u32 map_start = 0x80000;
+	u32 saved[ARRAY_SIZE(byt_copy_receiver_settings)], saved_phy, phy;
+	unsigned int touched = 0;
+	void __iomem *receiver;
+	int ret;
+	bool restored = true;
+
+	ret = byt_read_config(pm, BYT_ISP_CSI_CONTROL, &saved_phy);
+	if (ret || saved_phy == U32_MAX)
+		return ret ? ret : -ENODATA;
+	receiver = ioremap(pm->window->start + map_start, SZ_64K);
+	if (!receiver)
+		return -ENOMEM;
+	for (unsigned int index = 0; index < ARRAY_SIZE(saved); index++) {
+		saved[index] = readl(receiver + byt_copy_receiver_settings[index].offset - map_start);
+		if (saved[index] == U32_MAX) {
+			ret = -ENODATA;
+			goto unmap;
+		}
+	}
+	phy = (saved_phy & ~BYT_CSI_PHY_FIELDS) | BIT(7) | BIT(0) | BIT(2);
+	ret = byt_csi_phy_write_verify(pm, phy);
+	if (ret)
+		goto restore;
+	byt_copy_reset_receiver(receiver);
+
+	for (unsigned int index = 0; index < ARRAY_SIZE(saved); index++) {
+		void __iomem *reg = receiver + byt_copy_receiver_settings[index].offset - map_start;
+		u32 mask = byt_copy_receiver_settings[index].mask;
+		u32 value = (saved[index] & ~mask) | (byt_copy_receiver_settings[index].value & mask);
+
+		writel(value, reg);
+		touched++;
+		if (readl(reg) != value) {
+			pci_err(pm->graphics, "AtomISP raw-copy receiver setting %#x did not read back\n",
+				byt_copy_receiver_settings[index].offset);
+			ret = -EIO;
+			goto restore;
+		}
+	}
+	trial->frame_receiver = receiver;
+	ret = byt_start_firmware(trial, retain_bases);
+	trial->frame_receiver = NULL;
+	pci_info(pm->graphics, "AtomISP raw-copy port 1 status %#010x, capture B short=%u long=%u\n",
+		 readl(receiver + BYT_CSI_PORT_STATUS + BYT_CSI_PORT_STRIDE - map_start),
+		 readl(receiver + 0x82024 - map_start), readl(receiver + 0x82028 - map_start));
+restore:
+	/* The receiver-enable word is last in the table and first to be restored. */
+	if (touched == ARRAY_SIZE(saved) && !*retain_bases) {
+		void __iomem *enable = receiver + BYT_CSI_PORT_READY + BYT_CSI_PORT_STRIDE - map_start;
+		u32 status;
+
+		writel(saved[touched - 1], enable);
+		restored = readl(enable) == saved[touched - 1];
+		touched--;
+		if (restored)
+			byt_copy_reset_receiver(receiver);
+		if (!restored ||
+		    readl_poll_timeout(receiver + 0x8203c - map_start, status,
+				       status != U32_MAX && !(status & (GENMASK(11, 9) | GENMASK(3, 2))),
+				       100, BYT_FW_STOP_TIMEOUT_US)) {
+			*retain_bases = true;
+			pci_err(pm->graphics, "AtomISP raw-copy receiver quiescence unverified (capture=%#x acquisition=%#x controller=%#x)\n",
+				readl(receiver + 0x203c), readl(receiver + 0x4028),
+				readl(receiver + 0x9044));
+			ret = -EIO;
+			goto unmap;
+		}
+	}
+	while (touched) {
+		void __iomem *reg;
+
+		--touched;
+		reg = receiver + byt_copy_receiver_settings[touched].offset - map_start;
+		writel(saved[touched], reg);
+		restored &= readl(reg) == saved[touched];
+		if (*retain_bases)
+			break;
+	}
+	if (!*retain_bases)
+		restored &= !byt_csi_phy_write_verify(pm, saved_phy);
+	if (!restored) {
+		trial->retain_pages = true;
+		pm->model.state = ATOMISP_FAULT;
+		pci_err(pm->graphics, "AtomISP raw-copy receiver restoration unverified\n");
+		ret = -EIO;
+	}
+unmap:
+	iounmap(receiver);
 	return ret;
 }
 
@@ -830,7 +1181,8 @@ static int byt_probe_startup_words(void *context, bool *retain_bases)
 	for (index = 0; index < ARRAY_SIZE(saved); index++)
 		staged &= readl(registers->startup + index * sizeof(u32)) == trial->startup[index];
 	if (staged && trial->run_firmware) {
-		ret = byt_start_firmware(trial, retain_bases);
+		ret = trial->copy_frame ? byt_start_firmware_with_receiver(trial, retain_bases) :
+					  byt_start_firmware(trial, retain_bases);
 		if (*retain_bases)
 			return ret;
 	}
@@ -882,6 +1234,19 @@ static int byt_probe_mmu_page(void *context, atomisp_reg_t *unused)
 		ret = byt_require_dma_idle(pm, true);
 		if (ret)
 			return ret;
+	}
+	if (trial->copy_idle) {
+		u32 enabled;
+
+		ret = byt_read_window_word(pm, BYT_ROOT_IRQ_ENABLE, &enabled);
+		if (ret || enabled)
+			return ret ? ret : -EBUSY;
+		for (unsigned int port = 0; port < BYT_CSI_PORT_COUNT; port++) {
+			ret = byt_read_window_word(pm, BYT_CSI_PORT_READY + port * BYT_CSI_PORT_STRIDE,
+						  &enabled);
+			if (ret || enabled)
+				return ret ? ret : -EBUSY;
+		}
 	}
 	registers.bases[0] = ioremap(pm->window->start + BYT_DATA_MMU_BASE_REGISTER, sizeof(u32));
 	if (!registers.bases[0])
@@ -1244,24 +1609,157 @@ static int byt_verify_fw_mapping(struct page **pages, const u8 *payload, unsigne
 	return 0;
 }
 
+static void byt_fw_prepare_copy_idle(u8 *group, bool vga)
+{
+	/* Linux 6.1 sh_css_sp_group, sh_css_sp_pipeline and sh_css_sp_stage. */
+	u8 *pipe = group + BYT_FW_COPY_PIPE_OFFSET;
+	u8 *stage = group + BYT_FW_COPY_STAGE_OFFSET;
+	/* Native single-pixel formatter for GRBG RAW10 on port 1. */
+	u8 *formatter = group + 112;
+	unsigned int width = vga ? BYT_FW_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH;
+	unsigned int height = vga ? BYT_FW_VGA_HEIGHT : BYT_FW_COPY_FRAME_HEIGHT;
+	unsigned int padded_width = ALIGN(width, 128);
+	unsigned int vectors_per_line = DIV_ROUND_UP(width, 64);
+	const u32 formatter_words[] = {
+		0, 0, 0, height, width, 1, 8 * 74, 0, 1, (74 - vectors_per_line) * 128, 0, 1,
+	};
+	const u16 unused_buffers[] = { 36, 124, 176, 220, 228, 236 };
+
+	group[0] = 1;      /* no_isp_sync */
+	group[4] = 1;      /* input_formatter.a_changed */
+	for (unsigned int index = 0; index < ARRAY_SIZE(formatter_words); index++)
+		put_unaligned_le32(formatter_words[index], formatter + index * sizeof(u32));
+	put_unaligned_le32(6, group + 384);       /* input_circuit.fmt_type: RAW10 */
+	put_unaligned_le32(5, group + 392);       /* input_circuit.input_mode: buffered sensor */
+	group[396] = 1;                           /* input_circuit_cfg_changed */
+
+	put_unaligned_le32(1, pipe);              /* pipe_id: copy */
+	put_unaligned_le32(BIT(31), pipe + 12);   /* pipe_config: acquire ISP for each stage */
+	put_unaligned_le32(U32_MAX, pipe + 16);   /* pipe_qos_config: invalid */
+	put_unaligned_le32(0x11, pipe + 20);      /* inout_port_config: host input and output */
+	put_unaligned_le32(5, pipe + 32);         /* input_system_mode: buffered sensor */
+	put_unaligned_le32(1, pipe + 36);         /* port_id */
+	put_unaligned_le32(1, pipe + BYT_FW_COPY_STAGES);
+	put_unaligned_le32(BYT_FW_COPY_STAGE_ADDRESS, pipe + 48);
+	put_unaligned_le32(U32_MAX, pipe + 88);   /* num_execs: unlimited */
+	put_unaligned_le32(2, pipe + 116);        /* output_frame_queue_id: C */
+	put_unaligned_le32(height, pipe + 120);   /* copy.raw.height */
+	put_unaligned_le32(width, pipe + 124);    /* copy.raw.width */
+	put_unaligned_le32(padded_width, pipe + 128);
+	put_unaligned_le32(74 * 64, pipe + 132);  /* copy.raw.max_input_width */
+	put_unaligned_le32(10, pipe + 136);       /* copy.raw.raw_bit_depth */
+
+	stage[8] = 1;       /* program_input_circuit */
+	stage[9] = 2;       /* func: input-system copy */
+	for (unsigned int index = 0; index < ARRAY_SIZE(unused_buffers); index++) {
+		u8 *attr = stage + unused_buffers[index];
+
+		put_unaligned_le32(U32_MAX, attr);
+		put_unaligned_le32(U32_MAX, attr + sizeof(u32));
+	}
+	put_unaligned_le16(width, stage + 68);    /* frames.out[0].info.res.width */
+	put_unaligned_le16(height, stage + 70);   /* frames.out[0].info.res.height */
+	put_unaligned_le16(padded_width, stage + 72);
+	stage[74] = 17;                          /* frames.out[0].info.format: unpacked raw */
+	stage[75] = 10;                          /* frames.out[0].info.raw_bit_depth */
+	put_unaligned_le32(2, stage + 80);        /* frames.out[0].buf_attr: queue C */
+	put_unaligned_le32(4, stage + 84);        /* frames.out[0].buf_attr: output frame */
+	stage[278] = 1;                          /* if_config_index: port 1 */
+}
+
+static u16 byt_fw_frame_sample(struct page **frame, unsigned int stride, unsigned int row,
+			       unsigned int column)
+{
+	unsigned int offset = row * stride + column * sizeof(u16);
+	const u8 *page = page_address(frame[offset / PAGE_SIZE]);
+
+	return get_unaligned_le16(page + offset % PAGE_SIZE);
+}
+
+static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, bool returned,
+			       bool vga)
+{
+	unsigned int unchanged = 0, out_of_range = 0, complete_rows = 0;
+	unsigned int width = vga ? BYT_FW_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH;
+	unsigned int height = vga ? BYT_FW_VGA_HEIGHT : BYT_FW_COPY_FRAME_HEIGHT;
+	unsigned int stride = vga ? BYT_FW_VGA_STRIDE : BYT_FW_COPY_FRAME_STRIDE;
+	unsigned int preview_width = vga ? BYT_FW_VGA_PREVIEW_WIDTH : width;
+	unsigned int preview_height = vga ? BYT_FW_VGA_PREVIEW_HEIGHT : height;
+	u16 minimum = U16_MAX, maximum = 0;
+	u8 samples[BYT_FW_VGA_PREVIEW_WIDTH * sizeof(u16)];
+	char hex[sizeof(samples) * 2 + 1];
+
+	for (unsigned int row = 0; row < height; row++) {
+		bool complete = true;
+
+		for (unsigned int column = 0; column < width; column++) {
+			u16 sample = byt_fw_frame_sample(frame, stride, row, column);
+
+			if (sample == (BYT_FW_OUTPUT_MARKER * 0x101)) {
+				unchanged++;
+				complete = false;
+				continue;
+			}
+			if (sample > 1023) {
+				out_of_range++;
+				complete = false;
+				continue;
+			}
+			minimum = min(minimum, sample);
+			maximum = max(maximum, sample);
+		}
+		complete_rows += complete;
+	}
+	pci_info(pm->graphics, "AtomISP color-bar output: %ux%u returned=%u complete_rows=%u unchanged=%u out-of-range=%u min=%u max=%u\n",
+		 width, height, returned, complete_rows, unchanged, out_of_range, minimum, maximum);
+	for (unsigned int row = 0; row < preview_height; row++) {
+		unsigned int source_row = (row & ~1U) * (height / preview_height) + (row & 1);
+
+		/* Keep adjacent Bayer samples together when reducing the preview. */
+		for (unsigned int column = 0; column < preview_width; column++) {
+			unsigned int source_column = (column & ~1U) * (width / preview_width) + (column & 1);
+			u16 sample = byt_fw_frame_sample(frame, stride, source_row, source_column);
+
+			put_unaligned_le16(sample, samples + column * sizeof(sample));
+		}
+		*bin2hex(hex, samples, preview_width * sizeof(u16)) = '\0';
+		pci_info(pm->graphics, "AtomISP color-bar row %02u %s\n", row, hex);
+	}
+	return returned && complete_rows == height && minimum != maximum ? 0 : -ENODATA;
+}
+
 static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_pages,
 			       const u8 *payload, const u32 *startup, enum atomisp_fw_trial operation)
 {
+	bool copy_vga = operation == ATOMISP_FW_COPY_VGA;
+	bool copy_frame = operation == ATOMISP_FW_COPY_FRAME || copy_vga;
 	struct byt_mmu_trial trial = {
 		.pm = pm, .startup = startup, .data_pages = data_pages,
 		.run_firmware = operation != ATOMISP_FW_STAGE,
 		.buffer_handoff = operation == ATOMISP_FW_BUFFER_HANDOFF ||
-				  operation == ATOMISP_FW_OUTPUT_QUEUE,
-		.output_queue = operation == ATOMISP_FW_OUTPUT_QUEUE,
+				  operation == ATOMISP_FW_OUTPUT_QUEUE ||
+				  operation == ATOMISP_FW_COPY_IDLE || copy_frame,
+		.output_queue = operation == ATOMISP_FW_OUTPUT_QUEUE || operation == ATOMISP_FW_COPY_IDLE ||
+				copy_frame,
+		.copy_idle = operation == ATOMISP_FW_COPY_IDLE || copy_frame,
+		.copy_frame = copy_frame,
+		.copy_vga = copy_vga,
 	};
-	struct page *pages[3 + BYT_FW_PAGES + BYT_FW_OUTPUT_PAGES];
+	struct page **pages;
 	const unsigned int descriptor_page = BYT_FW_PAGES + 3;
+	const unsigned int frame_pages = copy_vga ? BYT_FW_VGA_FRAME_PAGES : BYT_FW_OUTPUT_FRAME_PAGES;
+	const unsigned int frame_end = descriptor_page + 1 + frame_pages;
 	unsigned int count = data_pages ? 2 + data_pages : 1;
 	unsigned int allocated;
 	int ret;
 
 	if (PAGE_SIZE != SZ_4K)
 		return -EOPNOTSUPP;
+	if (data_pages >= PAGE_SIZE / sizeof(u32))
+		return -EINVAL;
+	pages = kcalloc(count, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
 
 	for (allocated = 0; allocated < count; allocated++) {
 		pages[allocated] = alloc_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
@@ -1306,28 +1804,43 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		/* sh_css_hmm_buffer: the first word is payload.frame.frame_data. */
 		put_unaligned_le32(BYT_FW_OUTPUT_FRAME_ADDRESS, descriptor);
 		clflush_cache_range(descriptor, PAGE_SIZE);
-		for (unsigned int index = descriptor_page + 1; index < count; index++) {
+		for (unsigned int index = descriptor_page + 1; index < frame_end; index++) {
 			void *frame = page_address(pages[index]);
 
 			memset(frame, BYT_FW_OUTPUT_MARKER, PAGE_SIZE);
 			clflush_cache_range(frame, PAGE_SIZE);
 		}
 	}
+	if (trial.copy_idle) {
+		void *group = page_address(pages[descriptor_page - 1]);
+
+		byt_fw_prepare_copy_idle(group, copy_vga);
+		clflush_cache_range(group, PAGE_SIZE);
+	}
 	ret = byt_probe_window(pm, &byt_mmu_trial_ops, &trial);
-	if (trial.retain_pages)
+	if (trial.retain_pages) {
+		kfree(pages);
 		return ret;
-	if (!ret && trial.output_queue) {
+	}
+	if (trial.output_queue) {
 		bool intact = true;
 
-		for (unsigned int index = descriptor_page + 1; index < count; index++) {
+		for (unsigned int index = descriptor_page + 1; index < frame_end; index++) {
 			void *frame = page_address(pages[index]);
 
 			clflush_cache_range(frame, PAGE_SIZE);
 			intact &= !memchr_inv(frame, BYT_FW_OUTPUT_MARKER, PAGE_SIZE);
 		}
-		if (!intact) {
-			pci_err(pm->graphics, "AtomISP output frame changed without a stream start\n");
-			ret = -EIO;
+		if (trial.frame_returned || (trial.copy_frame && !intact)) {
+			int frame_result = byt_fw_report_frame(pm, &pages[descriptor_page + 1],
+							      trial.frame_returned, copy_vga);
+
+			if (!ret)
+				ret = frame_result;
+		} else if (!intact) {
+			pci_err(pm->graphics, "AtomISP idle trial modified the output frame\n");
+			if (!ret)
+				ret = -EIO;
 		} else {
 			pci_info(pm->graphics, "AtomISP output frame marker intact after firmware stop\n");
 		}
@@ -1335,6 +1848,7 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 free_pages:
 	while (allocated)
 		__free_page(pages[--allocated]);
+	kfree(pages);
 	return ret;
 }
 
@@ -1366,6 +1880,11 @@ int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *devi
 		data_pages += BYT_FW_MIPI_BUFFER_PAGES;
 	if (operation == ATOMISP_FW_OUTPUT_QUEUE)
 		data_pages += BYT_FW_OUTPUT_PAGES;
+	if (operation == ATOMISP_FW_COPY_IDLE || operation == ATOMISP_FW_COPY_FRAME)
+		data_pages += BYT_FW_OUTPUT_PAGES + BYT_FW_COPY_INPUT_PAGES;
+	if (operation == ATOMISP_FW_COPY_VGA)
+		data_pages += 1 + BYT_FW_VGA_FRAME_PAGES +
+			      BYT_FW_COPY_INPUT_COUNT * BYT_FW_VGA_INPUT_BUFFER_PAGES;
 
 	ret = request_firmware_direct(&firmware, BYT_FW_NAME, device);
 	if (ret)
@@ -1377,6 +1896,7 @@ int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *devi
 	    get_unaligned_le32(data + 72 + 8) != 0 ||
 	    get_unaligned_le32(data + 72 + 16) != 0x62b0 ||
 	    get_unaligned_le32(data + 72 + 20) != BYT_FW_PER_FRAME ||
+	    get_unaligned_le32(data + 72 + 24) != BYT_FW_GROUP_DMEM ||
 	    get_unaligned_le32(data + 72 + 32) != BYT_FW_HOST_QUEUE ||
 	    get_unaligned_le32(data + 72 + 36) != BYT_FW_HOST_COMM ||
 	    get_unaligned_le32(data + 72 + 40) != BYT_FW_ISP_STARTED ||

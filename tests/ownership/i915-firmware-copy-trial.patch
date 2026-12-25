@@ -1,0 +1,18 @@
+--- a/drivers/gpu/drm/i915/i915_driver.c
++++ b/drivers/gpu/drm/i915/i915_driver.c
+@@ -918,6 +918,15 @@
+ 	} else if (sysfs_streq(buffer, "trial-firmware-output-queue")) {
+ 		operation = "trial-firmware-output-queue";
+ 		ret = atomisp_byt_pm_trial_firmware(pm, device, ATOMISP_FW_OUTPUT_QUEUE);
++	} else if (sysfs_streq(buffer, "trial-firmware-copy-idle")) {
++		operation = "trial-firmware-copy-idle";
++		ret = atomisp_byt_pm_trial_firmware(pm, device, ATOMISP_FW_COPY_IDLE);
++	} else if (sysfs_streq(buffer, "trial-firmware-copy-frame")) {
++		operation = "trial-firmware-copy-frame";
++		ret = atomisp_byt_pm_trial_firmware(pm, device, ATOMISP_FW_COPY_FRAME);
++	} else if (sysfs_streq(buffer, "trial-firmware-copy-vga")) {
++		operation = "trial-firmware-copy-vga";
++		ret = atomisp_byt_pm_trial_firmware(pm, device, ATOMISP_FW_COPY_VGA);
+ 	} else if (sysfs_streq(buffer, "observe-csi")) {
+ 		operation = "observe-csi";
+ 		ret = atomisp_byt_pm_observe_csi(pm, 0, false);

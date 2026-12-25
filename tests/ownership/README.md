@@ -143,3 +143,29 @@ Apply the [output-queue patch](i915-firmware-output-queue-trial.patch) after the
 The test allocates one page for the firmware's `sh_css_hmm_buffer` descriptor and three pages for a 48 × 48 10-bit raw frame. The Linux driver pads each row to 128 samples and stores each sample in a 16-bit word. The test queues the descriptor's imaging-unit virtual address on thread 0, queue C, then sends one `BUFFER_ENQUEUED` event. It reports both consumer indices and checks the frame's fill pattern after verifying scalar reset and disabled bus mastering. The sensor and capture pipeline stay idle during this test. [Linux queue and buffer layout](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/sh_css_internal.h) [Linux frame allocation](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/runtime/frame/src/frame.c)
 
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the event consumer advanced from `0` to `1`. The output queue consumer was still `0` at that point. After firmware stop, all three output pages retained their fill pattern. The notification was delivered, with descriptor dequeue and pixel transfer still to be verified in a running pipeline.
+
+## Buffered 640 × 480 color-bar capture
+
+Apply the [raw-copy patch](i915-firmware-copy-trial.patch) after the output-queue patch and rebuild both modules. Build the [sensor test module](../sensor/README.md) for the same kernel. Use a one-time text-only boot with the tested firmware, a separate control connection, an active 30-second watchdog, and a fallback to the stock boot entry. This trial uses port 1 on HP board `815D` and the verified active-low sensor reset wiring.
+
+After an acknowledged `start`, run the following in a Bash root shell. Set `transition` to the graphics device's `atomisp_pm_transition` attribute and `sensor_module` to the built `mt9m114_id_test.ko`. The sensor must be unbound before the trial. Leave `small_frame` at its default so the sensor emits 640 × 480.
+
+```bash
+cursor=$(journalctl -k -b -n1 --no-pager --show-cursor | sed -n 's/^-- cursor: //p')
+test -n "$cursor" && test -w "$transition" && test -r "$sensor_module" || exit 1
+(printf '%s\n' trial-firmware-copy-vga > "$transition") &
+capture=$!
+if grep -m1 'AtomISP raw-copy receiver ready for the bounded sensor test' \
+    < <(timeout 3s journalctl -k -b --after-cursor="$cursor" --no-pager -f -o cat); then
+    if insmod "$sensor_module" reset_gpio=1 stream_test=1 stream_observe_ms=1600; then
+        rmmod mt9m114_id_test
+    fi
+fi
+wait "$capture"
+```
+
+The test allocates two input buffers and one output buffer. It checks the returned descriptor address and validates every active 10-bit sample in the output after scalar reset and bus-master disable. Kernel messages report the receiver, acquisition and queue positions. The `color-bar row` messages contain a 64 × 48 preview sampled in adjacent Bayer tiles from the output buffer. [Linux input system initialization](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/runtime/isys/src/isys_init.c) [Linux frame allocation](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/runtime/frame/src/frame.c)
+
+On Debian kernel `6.1.0-59-amd64`, the firmware signaled output completion and returned the exact queued descriptor. All 480 rows and 307,200 samples passed validation, spanning values 0 through 1023. The receiver reported `0x200` with no frame synchronization or frame data errors. In the 48 × 48 comparison, 36 rows were written and the output descriptor was never returned.
+
+The normal firmware stop still timed out after the firmware consumed the request. The test reports that error even if the frame passed validation. The fallback reset verified that the scalar processor stopped and bus mastering was disabled. A separate `read-mmu-bases` check confirmed both page-table bases were zero, and `suspend` completed before reboot to the stock kernel. If the kernel reports unverified restoration, use the fallback reboot before issuing another camera operation.

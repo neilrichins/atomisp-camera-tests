@@ -36,6 +36,11 @@
 #define BYT_SCP_DMEM_BASE 0x300000
 #define BYT_DATA_MMU_BASE_REGISTER 0x70004
 #define BYT_ICACHE_MMU_BASE_REGISTER 0xa0004
+#define BYT_DMA_COMMAND_STATUS 0x40000
+#define BYT_DMA_COMMAND_IDLE 0x00000001
+#define BYT_MMU_VALID_ENTRY BIT(31)
+#define BYT_MMU_INVALID_ENTRY 0x7fffffffU
+#define BYT_SCRATCH_MARKER 0x41544f4dU
 /* Software state in the validated shisp_2400b0_v21.bin release. */
 #define BYT_SCP_FW_STATE_OFFSET (BYT_SCP_DMEM_BASE + 0x62ac)
 
@@ -431,7 +436,8 @@ static const struct atomisp_window_ops byt_mmu_base_ops = {
 struct byt_mmu_trial {
 	struct atomisp_byt_pm *pm;
 	struct page *page;
-	bool restore_failed;
+	bool scratch;
+	bool retain_pages;
 };
 
 static atomisp_reg_t byt_mmu_read(void *context, unsigned int unit)
@@ -453,16 +459,34 @@ static const struct atomisp_mmu_base_ops byt_mmu_register_ops = {
 	.write = byt_mmu_write,
 };
 
+static int byt_require_dma_idle(struct atomisp_byt_pm *pm)
+{
+	u32 status;
+	int ret;
+
+	ret = byt_read_window_word(pm, BYT_DMA_COMMAND_STATUS, &status);
+	if (ret)
+		return ret;
+	pci_info(pm->graphics, "AtomISP DMA command status %#010x\n", status);
+	return status == BYT_DMA_COMMAND_IDLE ? 0 : -EBUSY;
+}
+
 static int byt_probe_mmu_page(void *context, atomisp_reg_t *unused)
 {
 	struct byt_mmu_trial *trial = context;
 	struct atomisp_byt_pm *pm = trial->pm;
 	void __iomem *bases[2];
+	bool restore_failed;
 	int ret;
 
 	ret = byt_require_scp_reset(pm);
 	if (ret)
 		return ret;
+	if (trial->scratch) {
+		ret = byt_require_dma_idle(pm);
+		if (ret)
+			return ret;
+	}
 	bases[0] = ioremap(pm->window->start + BYT_DATA_MMU_BASE_REGISTER, sizeof(u32));
 	if (!bases[0])
 		return -ENOMEM;
@@ -472,17 +496,29 @@ static int byt_probe_mmu_page(void *context, atomisp_reg_t *unused)
 		return -ENOMEM;
 	}
 
-	pci_info(pm->graphics, "AtomISP testing both MMU bases with an invalid-entry table\n");
+	pci_info(pm->graphics, "AtomISP testing both MMU bases with %s\n",
+		 trial->scratch ? "a one-page scratch mapping" : "an invalid-entry table");
 	ret = atomisp_probe_mmu_bases(&byt_mmu_register_ops, bases, page_to_pfn(trial->page),
-				     &trial->restore_failed);
-	if (trial->restore_failed) {
+				     &restore_failed);
+	if (restore_failed) {
+		trial->retain_pages = true;
 		pm->model.state = ATOMISP_FAULT;
-		pci_err(pm->graphics, "AtomISP MMU rollback unverified, page retained until reboot\n");
+		pci_err(pm->graphics, "AtomISP MMU rollback unverified, trial pages retained until reboot\n");
 	} else if (!ret) {
 		pci_info(pm->graphics, "AtomISP both MMU bases accepted the trial page and were restored\n");
 	}
 	iounmap(bases[1]);
 	iounmap(bases[0]);
+	if (trial->scratch && !restore_failed) {
+		int dma_ret = byt_require_dma_idle(pm);
+
+		if (dma_ret) {
+			trial->retain_pages = true;
+			pm->model.state = ATOMISP_FAULT;
+			pci_err(pm->graphics, "AtomISP DMA idle unverified, trial pages retained until reboot\n");
+			ret = dma_ret;
+		}
+	}
 	return ret;
 }
 
@@ -589,23 +625,56 @@ int atomisp_byt_pm_read_mmu_bases(struct atomisp_byt_pm *pm)
 	return byt_probe_window(pm, &byt_mmu_base_ops, pm);
 }
 
-int atomisp_byt_pm_trial_mmu_bases(struct atomisp_byt_pm *pm)
+static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, bool scratch)
 {
-	struct byt_mmu_trial trial = { .pm = pm };
+	struct byt_mmu_trial trial = { .pm = pm, .scratch = scratch };
+	struct page *pages[3] = {};
+	unsigned int count = scratch ? ARRAY_SIZE(pages) : 1;
+	unsigned int allocated;
 	int ret;
 
 	if (PAGE_SIZE != SZ_4K)
 		return -EOPNOTSUPP;
-	trial.page = alloc_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
-	if (!trial.page)
-		return -ENOMEM;
 
-	/* Bit 31 is clear in every entry, so the trial exposes no mapped pages. */
-	clflush_cache_range(page_address(trial.page), PAGE_SIZE);
+	for (allocated = 0; allocated < count; allocated++) {
+		pages[allocated] = alloc_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
+		if (!pages[allocated]) {
+			ret = -ENOMEM;
+			goto free_pages;
+		}
+	}
+	trial.page = pages[0];
+	if (scratch) {
+		u32 *root = page_address(pages[0]);
+		u32 *leaf = page_address(pages[1]);
+		u32 *buffer = page_address(pages[2]);
+
+		/* Match the Linux AtomISP two-level layout. Only ISP 0x1000 is mapped. */
+		memset32(root, BYT_MMU_INVALID_ENTRY, PAGE_SIZE / sizeof(*root));
+		memset32(leaf, BYT_MMU_INVALID_ENTRY, PAGE_SIZE / sizeof(*leaf));
+		root[0] = BYT_MMU_VALID_ENTRY | page_to_pfn(pages[1]);
+		leaf[1] = BYT_MMU_VALID_ENTRY | page_to_pfn(pages[2]);
+		buffer[0] = BYT_SCRATCH_MARKER;
+	}
+	for (unsigned int index = 0; index < count; index++)
+		clflush_cache_range(page_address(pages[index]), PAGE_SIZE);
 	ret = byt_probe_window(pm, &byt_mmu_trial_ops, &trial);
-	if (!trial.restore_failed)
-		__free_page(trial.page);
+	if (trial.retain_pages)
+		return ret;
+free_pages:
+	while (allocated)
+		__free_page(pages[--allocated]);
 	return ret;
+}
+
+int atomisp_byt_pm_trial_mmu_bases(struct atomisp_byt_pm *pm)
+{
+	return byt_trial_mmu_bases(pm, false);
+}
+
+int atomisp_byt_pm_trial_scratch_mapping(struct atomisp_byt_pm *pm)
+{
+	return byt_trial_mmu_bases(pm, true);
 }
 
 int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm)
@@ -673,6 +742,7 @@ EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_status);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_fw_state);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_read_mmu_bases);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_trial_mmu_bases);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_trial_scratch_mapping);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_inspect_config);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_handoff);
 #else

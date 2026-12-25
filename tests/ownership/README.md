@@ -83,3 +83,13 @@ The test writes the page number to the data base, checks readback and confirms t
 The `window_probe_test.c` cases above also cover successful base readback, invalid input, nonzero baseline registers, mirrored registers, rejected writes and failed rollback. This trial checks register behavior. Hardware address translation and firmware execution are separate tests.
 
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, both registers accepted the temporary page number and returned to zero. The test also verified restoration of PCI Command and the register-window base address.
+
+## One-page scratch mapping
+
+Apply the [scratch-mapping patch](i915-mmu-scratch-trial.patch) after the base-write patch and rebuild both modules. On the supervised test boot, issue `trial-scratch-mapping` once after an acknowledged `start`. The test allocates a page directory, one second-level table, and one scratch page below 4 GiB. Only the single 4 KiB page beginning at image signal processor (ISP) address `0x1000` is mapped. The scratch page contains a known marker, and the Linux AtomISP invalid-entry value fills the unused entries. [Linux page-table layout](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/include/mmu/isp_mmu.h)
+
+The test holds the scalar processor at reset and bus mastering disabled. It reads the direct memory access (DMA) command status at `0x40000` before and after the base-register transaction and requires the documented idle value `0x00000001`. It restores both bases before releasing the three pages. If it cannot verify that rollback or the final idle state, the backend enters its fault state and retains the pages until reboot. [Intel DMA command status register](https://www.intel.com/content/dam/www/public/us/en/documents/datasheets/atom-z36xxx-z37xxx-datasheet-vol-2-329518.pdf#page=951)
+
+The Intel register map documents the command status as read-only and describes DMA command streams from the scalar processor and the ISP. The scratch trial does not issue a transfer or prove that the hardware walks the table. [Intel streaming monitor descriptions](https://www.intel.com/content/dam/www/public/us/en/documents/datasheets/atom-z36xxx-z37xxx-datasheet-vol-2-329518.pdf#page=778)
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, both units accepted the directory's page number and returned to zero. DMA command status was `0x00000001` before and after the trial. The register window also returned to its original state.

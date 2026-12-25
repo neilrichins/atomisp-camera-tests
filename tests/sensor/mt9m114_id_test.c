@@ -5,12 +5,36 @@
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/version.h>
+#include <asm/unaligned.h>
 
 #define MT9M114_EXPECTED_ID 0x2481
+#define MT9M114_COMMAND 0x0080
+#define MT9M114_COMMAND_SET_STATE BIT(1)
+#define MT9M114_COMMAND_OK BIT(15)
+#define MT9M114_HEARTBEAT 0x8006
+#define MT9M114_NEXT_STATE 0xdc00
+#define MT9M114_CURRENT_STATE 0xdc01
+#define MT9M114_COMMAND_STATUS 0xdc02
+#define MT9M114_CHANGE_CONFIG 0x28
+#define MT9M114_STREAMING 0x31
+#define MT9M114_ENTER_STANDBY 0x50
+#define MT9M114_STANDBY 0x52
 
 static bool reset_gpio;
 module_param(reset_gpio, bool, 0444);
 MODULE_PARM_DESC(reset_gpio, "Pulse the sole firmware GPIO when verified as active-low reset");
+
+static bool stream_test;
+module_param(stream_test, bool, 0444);
+MODULE_PARM_DESC(stream_test, "Run a bounded RAW10 color-bar and frame heartbeat test");
+
+struct mt9m114_test_register {
+	u16 reg;
+	u16 value;
+	u8 width;
+};
+
+#include "mt9m114_test_mode.h"
 
 struct mt9m114_reset {
 	struct gpio_desc *gpio;
@@ -58,27 +82,158 @@ static int mt9m114_pulse_reset(struct device *device)
 	return 0;
 }
 
-static int mt9m114_id_probe(struct i2c_client *client)
+static int mt9m114_read(struct i2c_client *client, u16 reg, u8 width, u16 *value)
 {
-	u8 chip_id_register[] = { 0x00, 0x00 };
+	u8 address[2];
 	u8 data[2];
 	struct i2c_msg messages[] = {
 		{
 			.addr = client->addr,
-			.len = sizeof(chip_id_register),
-			.buf = chip_id_register,
+			.len = sizeof(address),
+			.buf = address,
 		}, {
 			.addr = client->addr,
 			.flags = I2C_M_RD,
-			.len = sizeof(data),
+			.len = width,
 			.buf = data,
 		},
 	};
-	unsigned int chip_id;
+	int ret;
+
+	put_unaligned_be16(reg, address);
+	ret = i2c_transfer(client->adapter, messages, ARRAY_SIZE(messages));
+	if (ret != ARRAY_SIZE(messages))
+		return ret < 0 ? ret : -EIO;
+	*value = width == 1 ? data[0] : get_unaligned_be16(data);
+	return 0;
+}
+
+static int mt9m114_write(struct i2c_client *client, u16 reg, u8 width, u16 value)
+{
+	u8 data[4];
+	int ret;
+
+	put_unaligned_be16(reg, data);
+	if (width == 1)
+		data[2] = value;
+	else
+		put_unaligned_be16(value, data + 2);
+	ret = i2c_master_send(client, data, 2 + width);
+	return ret == 2 + width ? 0 : (ret < 0 ? ret : -EIO);
+}
+
+static int mt9m114_wait_command(struct i2c_client *client, bool require_ok)
+{
+	u16 command;
+	int ret;
+
+	for (unsigned int attempt = 0; attempt < 100; attempt++) {
+		ret = mt9m114_read(client, MT9M114_COMMAND, 2, &command);
+		if (ret)
+			return ret;
+		if (!(command & MT9M114_COMMAND_SET_STATE))
+			return !require_ok || (command & MT9M114_COMMAND_OK) ? 0 : -EIO;
+		usleep_range(5000, 6000);
+	}
+	return -ETIMEDOUT;
+}
+
+static int mt9m114_set_state(struct i2c_client *client, u8 next, u8 expected)
+{
+	u16 state, status;
+	int ret;
+
+	ret = mt9m114_wait_command(client, false);
+	if (!ret)
+		ret = mt9m114_write(client, MT9M114_NEXT_STATE, 1, next);
+	if (!ret)
+		ret = mt9m114_write(client, MT9M114_COMMAND, 2,
+				    MT9M114_COMMAND_OK | MT9M114_COMMAND_SET_STATE);
+	if (!ret)
+		ret = mt9m114_wait_command(client, true);
+	if (ret)
+		return ret;
+	ret = mt9m114_read(client, MT9M114_COMMAND_STATUS, 1, &status);
+	if (ret || status)
+		return ret ? ret : -EIO;
+
+	for (unsigned int attempt = 0; attempt < 100; attempt++) {
+		ret = mt9m114_read(client, MT9M114_CURRENT_STATE, 1, &state);
+		if (ret || state == expected)
+			return ret;
+		usleep_range(2000, 2500);
+	}
+	return -ETIMEDOUT;
+}
+
+static int mt9m114_test_stream(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	u16 before, after, standby_counter, standby_later;
+	int ret, stop;
+
+	ret = mt9m114_wait_command(client, false);
+	if (ret)
+		return ret;
+	for (unsigned int index = 0; index < ARRAY_SIZE(mt9m114_vga_raw10); index++) {
+		const struct mt9m114_test_register *entry = &mt9m114_vga_raw10[index];
+
+		ret = mt9m114_write(client, entry->reg, entry->width, entry->value);
+		if (ret) {
+			dev_err(dev, "RAW10 setup write failed at %#06x (%d)\n", entry->reg, ret);
+			goto standby;
+		}
+	}
+	/* Program the documented solid color bars before issuing Change-Config. */
+	ret = mt9m114_write(client, 0xc84d, 1, 0x04);
+	if (!ret)
+		ret = mt9m114_write(client, 0xc84c, 1, 0x02);
+	if (!ret)
+		ret = mt9m114_set_state(client, MT9M114_CHANGE_CONFIG, MT9M114_STREAMING);
+	if (ret)
+		goto standby;
+
+	dev_info(dev, "sensor reported streaming state 0x31 in 640x480 RAW10 color-bar mode\n");
+	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &before);
+	if (ret)
+		goto standby;
+	msleep(250);
+	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &after);
+	if (!ret && before == after)
+		ret = -ENODATA;
+	if (!ret)
+		dev_info(dev, "sensor frame heartbeat advanced by %u in 250 ms\n", (u16)(after - before));
+
+standby:
+	stop = mt9m114_set_state(client, MT9M114_ENTER_STANDBY, MT9M114_STANDBY);
+	if (stop) {
+		dev_err(dev, "standby was not verified (%d), releasing the ACPI power domain\n", stop);
+		return stop;
+	}
+	dev_info(dev, "sensor reported standby state 0x52\n");
+	if (ret)
+		return ret;
+	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &standby_counter);
+	if (ret)
+		return ret;
+	msleep(100);
+	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &standby_later);
+	if (!ret && standby_counter != standby_later)
+		ret = -EIO;
+	if (!ret)
+		dev_info(dev, "sensor frame heartbeat remained stopped in standby\n");
+	return ret;
+}
+
+static int mt9m114_id_probe(struct i2c_client *client)
+{
+	u16 chip_id;
 	int ret;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		return -EOPNOTSUPP;
+	if (stream_test && !reset_gpio)
+		return dev_err_probe(&client->dev, -EINVAL, "stream test requires verified reset GPIO\n");
 
 	if (reset_gpio) {
 		ret = mt9m114_pulse_reset(&client->dev);
@@ -92,18 +247,20 @@ static int mt9m114_id_probe(struct i2c_client *client)
 	 * and data read. No sensor register contents are written.
 	 */
 	msleep(50);
-	ret = i2c_transfer(client->adapter, messages, ARRAY_SIZE(messages));
-	if (ret != ARRAY_SIZE(messages)) {
-		ret = ret < 0 ? ret : -EIO;
+	ret = mt9m114_read(client, 0x0000, 2, &chip_id);
+	if (ret)
 		return dev_err_probe(&client->dev, ret, "chip ID read failed\n");
-	}
 
-	chip_id = (data[0] << 8) | data[1];
 	if (chip_id != MT9M114_EXPECTED_ID)
 		return dev_err_probe(&client->dev, -ENODEV,
 				     "unexpected chip ID %#06x\n", chip_id);
 
 	dev_info(&client->dev, "chip ID matched %#06x\n", chip_id);
+	if (stream_test) {
+		ret = mt9m114_test_stream(client);
+		if (ret)
+			return dev_err_probe(&client->dev, ret, "bounded stream test failed\n");
+	}
 	return 0;
 }
 

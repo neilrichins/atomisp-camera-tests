@@ -21,5 +21,16 @@ On a Bay Trail tablet running Debian kernel `6.1.0-59-amd64`, the default read f
 
 This verifies sensor communication. Image transfer, AtomISP interrupt delivery, and frame capture are outside this test.
 
+## Bounded sensor stream test
+
+The optional `stream_test=1` parameter requires `reset_gpio=1` and the same verified active-low reset wiring. The module configures the legacy 640 × 480 RAW10 serial mode, selects the sensor's built-in solid color bars, and checks for sensor state `0x31`. It reads the sensor's frame heartbeat twice, 250 ms apart. It then requests standby, checks for state `0x52`, and verifies that the heartbeat stops. Unload the module after each trial so the firmware can release the sensor's power resources.
+
+```sh
+sudo insmod ./mt9m114_id_test.ko reset_gpio=1 stream_test=1
+sudo rmmod mt9m114_id_test
+```
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, the sensor reported streaming and its heartbeat advanced by 20 during the sampling interval. It then reported standby, and its power state returned to `D3hot` after unload. The heartbeat is a sensor-side observation. The test stores no image data. [MT9M114 register reference, sensor heartbeat and system manager](https://cdck-file-uploads-canada1.s3.dualstack.ca-central-1.amazonaws.com/flex029/uploads/openmv1/original/2X/2/2e8b6c85f3ac9bcf196e2b96f26dd01ea44e90dc.pdf#page=47)
+
 - [Upstream sensor chip-ID check](https://github.com/torvalds/linux/blob/v7.2/drivers/media/i2c/mt9m114.c)
 - [Legacy sensor reset sequence](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/atomisp-mt9m114.c)

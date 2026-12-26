@@ -112,6 +112,22 @@ To try the correction in the live preview, replace the converter command in the 
 
 On HP board `815D`, with the ceiling light-emitting diodes (LEDs) on, the gains above came from a white-paper patch at 350 exposure lines. On two separate captures at 200 and 350 lines, the patch's red and blue means were within 0.12% of the average green level after correction. The sampled patch did not clip. The result is a white-balance measurement for that target and lighting.
 
+### Ceiling-light flicker trial
+
+The HP captured a stationary paper patch at seven manual exposure settings with the ceiling LEDs on and analog gain fixed. Each run discarded 16 startup frames and measured the next 128. For frame variation, the test took the difference between the 95th and 5th percentiles of mean green brightness and divided it by the median. For moving bands, it normalized each frame's row means by its overall brightness, removed each row's time median, averaged the residuals in blocks of 12 rows, and calculated their root-mean-square value.
+
+| Exposure (lines) | Nominal exposure (ms) | Frame variation | Moving-band variation |
+| ---: | ---: | ---: | ---: |
+| 96 | 2.50 | 0.360% | 0.288% |
+| 192 | 5.00 | 0.248–0.357% | 0.194–0.195% |
+| 320 | 8.33 | 0.165% | 0.150% |
+| 350 | 9.11 | 0.176% | 0.138% |
+| 384 | 10.00 | 0.171–0.242% | 0.128–0.131% |
+| 420 | 10.94 | 0.184% | 0.130% |
+| 480 | 12.50 | 0.127% | 0.120% |
+
+Nominal exposure uses the mode table's 48 MHz pixel clock and 1,250 pixel clocks per line. The manufacturer documents 10 ms as the light-intensity period for typical 50 Hz flicker. The two 384-line runs gave similar moving-band results to the neighboring unclipped settings, with no distinct improvement at 10 ms. At 480 lines, some green samples clipped. This test measures one scene and lighting setup. It gives no evidence that a 50 Hz preset is needed for this setup. Firmware termination and sensor standby were verified after all nine runs. [MT9M114 datasheet, flicker avoidance](https://www.onsemi.com/download/data-sheet/pdf/mt9m114-d.pdf#page=29) · [Linux register definitions](https://codebrowser.dev/linux/linux/drivers/media/i2c/mt9m114.c.html#MT9M114_CAM_SENSOR_CFG_PIXCLK)
+
 ## Use a standard webcam app through a loopback device
 
 Start the supervised boot with the managed sensor driver and `atomisp_vga_v4l2.ko continuous=1` as above. Build the BA10 converter and obtain `v4l2loopback` 0.13.2 for the same kernel. Set `loopback_module` to the built module path and load a dedicated virtual device. [Debian Bookworm backports source](https://packages.debian.org/bookworm-backports/source/v4l2loopback)

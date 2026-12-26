@@ -1,10 +1,24 @@
 # Install the Intel AtomISP driver for a supervised test boot
 
-The verified setup is the HP Pavilion x2 Detachable 10-n053na, board `815D`, running Debian 12 with kernel `6.1.0-59-amd64` from source package `linux 6.1.195-1`. Build the graphics, ownership, sensor, and Video4Linux2 (V4L2) modules for that exact kernel. The supervised setup uses a separate initial RAM filesystem (initramfs) and a one-time GRand Unified Bootloader (GRUB) entry. A permanent desktop installation has not been verified. [Debian kernel source and packages](https://packages.debian.org/source/bookworm/linux)
+The verified setup is the HP Pavilion x2 Detachable 10-n053na, board `815D`, running Debian 12 with kernel `6.1.0-59-amd64` from source package `linux 6.1.195-1`. Use the graphics, ownership, sensor, and Video4Linux2 (V4L2) modules for that exact kernel. The supervised setup uses a separate initial RAM filesystem (initramfs) and a one-time GRand Unified Bootloader (GRUB) entry. A permanent desktop installation has not been verified. [Debian kernel source and packages](https://packages.debian.org/source/bookworm/linux)
 
 Before starting, confirm that you can select the stock Debian entry at the physical console and connect from another computer using Secure Shell (SSH). The verified setup used an active 30-second hardware watchdog. The test modules must be loadable under the machine's module-signature policy. Stop if your boot configuration, kernel build, or board differs from this procedure.
 
-## 1. Build the four modules
+## 1. Obtain the four modules and firmware
+
+### Use the prebuilt test bundle
+
+Download the module archive and `SHA256SUMS` from the [GitHub test release](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/releases/tag/v0.1.0-test.1). In the download directory, verify the archive before extracting it.
+
+```bash
+archive=atomisp-v0.1.0-test.1-6.1.0-59-amd64.tar.gz
+sha256sum --strict --check <(awk -v archive="$archive" '$2 == archive' SHA256SUMS) &&
+    tar -xzf "$archive"
+```
+
+Set `MODULES` to the absolute path of the extracted `atomisp-v0.1.0-test.1-6.1.0-59-amd64` directory. Obtain a trusted copy of `shisp_2400b0_v21.bin` separately and check its release with the [firmware metadata tool](tests/firmware/README.md). Continue to [Prepare a separate boot image](#2-prepare-a-separate-boot-image).
+
+### Build from source
 
 Use an x86-64 build machine with Git, Make, the kernel build tools, and the matching Debian kernel headers. The verified build used GNU Compiler Collection (GCC) 13. On a Debian build host, install `build-essential`, `patch`, `libelf-dev`, and `linux-headers-6.1.0-59-amd64` from the archive that provides the matching kernel. With a matching `deb-src` entry enabled, run `apt-get source linux=6.1.195-1` to extract the source. The Debian snapshot archive preserves package versions that have left the mirrors. [Debian snapshot archive](https://snapshot.debian.org/package/linux/6.1.195-1/)
 

@@ -60,7 +60,7 @@ The read-only script requires no administrator privileges. It checks sensor enum
 
 ## Install the driver
 
-Follow the [supervised installation guide](INSTALL.md) to build the four modules, prepare the one-time test boot, capture a first frame, and return to stock Debian. Once installed for the test boot, use the [capture and preview guide](tests/v4l2/README.md) for live scenes and webcam applications.
+Follow the [supervised installation guide](INSTALL.md) to download the prebuilt test bundle or build the four modules from source, prepare the one-time test boot, capture a first frame, and return to stock Debian. Once installed for the test boot, use the [capture and preview guide](tests/v4l2/README.md) for live scenes and webcam applications.
 
 ## Driver and test layout
 

@@ -122,9 +122,9 @@
 #define BYT_FW_COPY_FRAME_WIDTH 48
 #define BYT_FW_COPY_FRAME_HEIGHT 48
 #define BYT_FW_COPY_FRAME_STRIDE 256
-#define BYT_FW_VGA_WIDTH 640
-#define BYT_FW_VGA_HEIGHT 480
-#define BYT_FW_VGA_STRIDE (BYT_FW_VGA_WIDTH * 2)
+#define BYT_FW_VGA_WIDTH ATOMISP_VGA_WIDTH
+#define BYT_FW_VGA_HEIGHT ATOMISP_VGA_HEIGHT
+#define BYT_FW_VGA_STRIDE ATOMISP_VGA_STRIDE
 #define BYT_FW_VGA_FRAME_PAGES DIV_ROUND_UP(BYT_FW_VGA_HEIGHT * BYT_FW_VGA_STRIDE, SZ_4K)
 /* Native packet layout needs 98 pages at this resolution. Leave room for extra packets. */
 #define BYT_FW_VGA_INPUT_BUFFER_PAGES 128
@@ -569,6 +569,8 @@ struct byt_mmu_trial {
 	bool copy_pair;
 	bool copy_burst;
 	bool copy_scene;
+	const struct atomisp_vga_capture *capture;
+	bool sensor_started;
 	unsigned int burst_completed;
 	void *burst_descriptors[2];
 	struct page **burst_frames[2];
@@ -760,6 +762,12 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 	pci_info(pm->graphics, "AtomISP raw-copy receiver ready for the bounded sensor test\n");
 	/* Allow the sensor module's ACPI power transitions while the ISP owns the window. */
 	iosf_mbi_punit_release();
+	if (trial->capture) {
+		ret = trial->capture->start_sensor();
+		if (ret)
+			goto stop_waiting;
+		trial->sensor_started = true;
+	}
 	do {
 		if (time_after_eq(jiffies, next_snapshot)) {
 			u32 packets = readl(trial->frame_receiver + 0x2028);
@@ -853,6 +861,7 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 		ret = -ETIMEDOUT;
 		usleep_range(500, 1000);
 	} while (time_before(jiffies, deadline));
+stop_waiting:
 	iosf_mbi_punit_acquire();
 	byt_fw_trace_copy(trial, dmem, "before-stop");
 	pci_info(pm->graphics, "AtomISP raw-copy wait result %d, events=%u timers=%u, output consumer=%u\n",
@@ -1094,7 +1103,11 @@ static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
 		if (trial->copy_vga && trial->frame_returned && trial->stream_stop_consumed) {
 			int terminate_ret = byt_fw_terminate_copy(pm, ctrl, dmem, dma);
 
-			if (!ret)
+			/* The application path accepts the verified termination fallback. */
+			if (trial->capture && ret == -ETIMEDOUT &&
+			    trial->burst_completed == BYT_FW_COPY_BURST_FRAMES && !terminate_ret)
+				ret = 0;
+			else if (!ret)
 				ret = terminate_ret;
 		}
 
@@ -1642,16 +1655,16 @@ unlock:
 	return result;
 }
 
-static int byt_probe_window(struct atomisp_byt_pm *pm,
-			    const struct atomisp_window_ops *ops, void *context)
+static int byt_probe_window_locked(struct atomisp_byt_pm *pm,
+				   const struct atomisp_window_ops *ops, void *context)
 {
 	u32 power, control, status;
 	bool restore_failed;
 	int result = -EBUSY;
 
-	mutex_lock(&owner_lock);
+	lockdep_assert_held(&owner_lock);
 	if (owner != pm || !pm->child || pm->model.state != ATOMISP_ACTIVE)
-		goto unlock;
+		return -EBUSY;
 	iosf_mbi_punit_acquire();
 	result = read_power(&power);
 	if (!result && !power_matches(power, BYT_ISP_POWER_ON)) {
@@ -1682,9 +1695,18 @@ static int byt_probe_window(struct atomisp_byt_pm *pm,
 		}
 	}
 	iosf_mbi_punit_release();
-unlock:
-	mutex_unlock(&owner_lock);
 	return result;
+}
+
+static int byt_probe_window(struct atomisp_byt_pm *pm,
+			    const struct atomisp_window_ops *ops, void *context)
+{
+	int ret;
+
+	mutex_lock(&owner_lock);
+	ret = byt_probe_window_locked(pm, ops, context);
+	mutex_unlock(&owner_lock);
+	return ret;
 }
 
 int atomisp_byt_pm_read_status(struct atomisp_byt_pm *pm)
@@ -1866,6 +1888,16 @@ static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, b
 	return returned && complete_rows == height && (scene || minimum != maximum) ? 0 : -ENODATA;
 }
 
+static void byt_fw_copy_scene(u8 *target, struct page **pages)
+{
+	for (unsigned int index = 0; index < BYT_FW_VGA_FRAME_PAGES; index++) {
+		void *page = page_address(pages[index]);
+
+		clflush_cache_range(page, PAGE_SIZE);
+		memcpy(target + index * PAGE_SIZE, page, PAGE_SIZE);
+	}
+}
+
 static int byt_fw_export_scene(struct atomisp_byt_pm *pm, struct page **pages)
 {
 	const size_t size = BYT_FW_VGA_HEIGHT * BYT_FW_VGA_STRIDE;
@@ -1883,12 +1915,7 @@ static int byt_fw_export_scene(struct atomisp_byt_pm *pm, struct page **pages)
 		ret = -ENOMEM;
 		goto unlock;
 	}
-	for (unsigned int index = 0; index < BYT_FW_VGA_FRAME_PAGES; index++) {
-		void *page = page_address(pages[index]);
-
-		clflush_cache_range(page, PAGE_SIZE);
-		memcpy(frame + index * PAGE_SIZE, page, PAGE_SIZE);
-	}
+	byt_fw_copy_scene(frame, pages);
 	scene_frame.data = frame;
 	scene_frame.size = size;
 	file = debugfs_create_blob("atomisp_scene_raw", 0400, NULL, &scene_frame);
@@ -1907,7 +1934,8 @@ unlock:
 }
 
 static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_pages,
-			       const u8 *payload, const u32 *startup, enum atomisp_fw_trial operation)
+			       const u8 *payload, const u32 *startup, enum atomisp_fw_trial operation,
+			       const struct atomisp_vga_capture *capture)
 {
 	bool copy_scene = operation == ATOMISP_FW_COPY_VGA_SCENE;
 	bool copy_burst = operation == ATOMISP_FW_COPY_VGA_BURST || copy_scene;
@@ -1928,6 +1956,7 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		.copy_pair = copy_pair,
 		.copy_burst = copy_burst,
 		.copy_scene = copy_scene,
+		.capture = capture,
 	};
 	struct page **pages;
 	const unsigned int descriptor_page = BYT_FW_PAGES + 3;
@@ -2008,12 +2037,28 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		trial.burst_descriptors[1] = descriptor;
 		trial.burst_frames[1] = &pages[second_descriptor_page + 1];
 	}
-	ret = byt_probe_window(pm, &byt_mmu_trial_ops, &trial);
+	if (capture) {
+		ret = byt_probe_window_locked(pm, &byt_mmu_trial_ops, &trial);
+		if (trial.sensor_started) {
+			int sensor_ret = capture->stop_sensor();
+
+			if (!ret)
+				ret = sensor_ret;
+		}
+	} else {
+		ret = byt_probe_window(pm, &byt_mmu_trial_ops, &trial);
+	}
 	if (trial.retain_pages) {
 		kfree(pages);
 		return ret;
 	}
-	if (copy_scene && trial.burst_completed == BYT_FW_COPY_BURST_FRAMES) {
+	if (capture) {
+		if (!ret && trial.burst_completed == BYT_FW_COPY_BURST_FRAMES)
+			byt_fw_copy_scene(capture->pixels,
+					  trial.burst_frames[(trial.burst_completed - 1) % 2]);
+		else if (!ret)
+			ret = -ENODATA;
+	} else if (copy_scene && trial.burst_completed == BYT_FW_COPY_BURST_FRAMES) {
 		int export = byt_fw_export_scene(pm, trial.burst_frames[(trial.burst_completed - 1) % 2]);
 
 		if (!ret)
@@ -2061,16 +2106,17 @@ free_pages:
 
 int atomisp_byt_pm_trial_mmu_bases(struct atomisp_byt_pm *pm)
 {
-	return byt_trial_mmu_bases(pm, 0, NULL, NULL, ATOMISP_FW_STAGE);
+	return byt_trial_mmu_bases(pm, 0, NULL, NULL, ATOMISP_FW_STAGE, NULL);
 }
 
 int atomisp_byt_pm_trial_scratch_mapping(struct atomisp_byt_pm *pm)
 {
-	return byt_trial_mmu_bases(pm, 1, NULL, NULL, ATOMISP_FW_STAGE);
+	return byt_trial_mmu_bases(pm, 1, NULL, NULL, ATOMISP_FW_STAGE, NULL);
 }
 
-int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
-				 enum atomisp_fw_trial operation)
+static int byt_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
+			      enum atomisp_fw_trial operation,
+			      const struct atomisp_vga_capture *capture)
 {
 	const struct firmware *firmware;
 	const u32 startup[] = {
@@ -2127,9 +2173,51 @@ int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *devi
 		ret = -EINVAL;
 	} else {
 		ret = byt_trial_mmu_bases(pm, data_pages, data + BYT_FW_PAYLOAD_OFFSET,
-					 startup, operation);
+					 startup, operation, capture);
 	}
 	release_firmware(firmware);
+	return ret;
+}
+
+int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
+				 enum atomisp_fw_trial operation)
+{
+	return byt_trial_firmware(pm, device, operation, NULL);
+}
+
+int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture)
+{
+	struct atomisp_byt_pm *pm;
+	int ret = -ENODEV;
+
+	if (!capture || !capture->pixels || !capture->start_sensor || !capture->stop_sensor)
+		return -EINVAL;
+	mutex_lock(&owner_lock);
+	pm = owner;
+	if (!pm || !pm->child)
+		goto unlock;
+	switch (pm->model.state) {
+	case ATOMISP_COLD:
+		ret = transition_locked(pm, BYT_ISP_POWER_OFF, atomisp_start);
+		break;
+	case ATOMISP_SUSPENDED:
+		ret = transition_locked(pm, BYT_ISP_POWER_OFF, atomisp_resume);
+		break;
+	default:
+		ret = -EBUSY;
+		break;
+	}
+	if (ret)
+		goto unlock;
+	ret = byt_trial_firmware(pm, &pm->graphics->dev, ATOMISP_FW_COPY_VGA_SCENE, capture);
+	if (pm->model.state == ATOMISP_ACTIVE) {
+		int suspend_ret = transition_locked(pm, BYT_ISP_POWER_ON, atomisp_suspend);
+
+		if (!ret)
+			ret = suspend_ret;
+	}
+unlock:
+	mutex_unlock(&owner_lock);
 	return ret;
 }
 
@@ -2201,6 +2289,7 @@ EXPORT_SYMBOL_GPL(atomisp_byt_pm_observe_csi);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_trial_mmu_bases);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_trial_scratch_mapping);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_trial_firmware);
+EXPORT_SYMBOL_GPL(atomisp_byt_pm_capture_vga);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_inspect_config);
 EXPORT_SYMBOL_GPL(atomisp_byt_pm_handoff);
 #else

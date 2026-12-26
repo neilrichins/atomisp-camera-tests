@@ -15,3 +15,5 @@ The [interrupt tests](interrupt/README.md) check isolated software dispatch and 
 The [power-controller test](power/README.md) checks and optionally cycles an idle Bay Trail AtomISP through its power controller.
 
 The [graphics ownership trial](ownership/README.md) verifies that the patched graphics driver can claim, release, and reclaim the camera processor's register window while the processor stays off.
+
+The [Video4Linux2 snapshot trial](v4l2/README.md) exposes the bounded capture path as a video device for standard Linux tools.

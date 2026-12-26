@@ -4,8 +4,11 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/version.h>
 #include <asm/unaligned.h>
+
+#include "mt9m114_managed.h"
 
 #define MT9M114_EXPECTED_ID 0x2481
 #define MT9M114_COMMAND 0x0080
@@ -39,6 +42,14 @@ MODULE_PARM_DESC(reset_gpio, "Pulse the sole firmware GPIO when verified as acti
 static bool stream_test;
 module_param(stream_test, bool, 0444);
 MODULE_PARM_DESC(stream_test, "Run a bounded RAW10 color-bar and frame heartbeat test");
+
+static bool managed;
+module_param(managed, bool, 0444);
+MODULE_PARM_DESC(managed, "Let the supervised capture driver start and stop the sensor");
+
+static DEFINE_MUTEX(managed_lock);
+static struct i2c_client *managed_sensor;
+static bool managed_streaming;
 
 static bool small_frame;
 module_param(small_frame, bool, 0444);
@@ -76,6 +87,13 @@ static void mt9m114_restore_reset(void *context)
 	gpiod_set_raw_value_cansleep(reset->gpio, reset->original_level);
 }
 
+static void mt9m114_toggle_reset(struct mt9m114_reset *reset)
+{
+	gpiod_set_raw_value_cansleep(reset->gpio, 0);
+	msleep(60);
+	gpiod_set_raw_value_cansleep(reset->gpio, 1);
+}
+
 static int mt9m114_pulse_reset(struct device *device)
 {
 	struct mt9m114_reset *reset;
@@ -104,9 +122,8 @@ static int mt9m114_pulse_reset(struct device *device)
 	if (ret)
 		return ret;
 
-	gpiod_set_raw_value_cansleep(reset->gpio, 0);
-	msleep(60);
-	gpiod_set_raw_value_cansleep(reset->gpio, 1);
+	dev_set_drvdata(device, reset);
+	mt9m114_toggle_reset(reset);
 	return 0;
 }
 
@@ -235,7 +252,7 @@ static int mt9m114_scene_exposure_readback(struct i2c_client *client)
 	return ret;
 }
 
-static int mt9m114_test_stream(struct i2c_client *client)
+static int mt9m114_start_stream(struct i2c_client *client)
 {
 	static const struct mt9m114_test_register crop[] = {
 		{ 0xc858, MT9M114_SMALL_SIZE, 2 },
@@ -250,8 +267,8 @@ static int mt9m114_test_stream(struct i2c_client *client)
 		{ 0xc922, MT9M114_SMALL_SIZE / 5 - 1, 2 },
 	};
 	struct device *dev = &client->dev;
-	u16 before, after, standby_counter, standby_later, output, width, height, mode;
-	int ret, stop;
+	u16 output, width, height, mode;
+	int ret;
 
 	ret = mt9m114_wait_command(client, false);
 	if (ret)
@@ -262,14 +279,14 @@ static int mt9m114_test_stream(struct i2c_client *client)
 		ret = mt9m114_write(client, entry->reg, entry->width, entry->value);
 		if (ret) {
 			dev_err(dev, "RAW10 setup write failed at %#06x (%d)\n", entry->reg, ret);
-			goto standby;
+			return ret;
 		}
 	}
 	if (small_frame) {
 		for (unsigned int index = 0; index < ARRAY_SIZE(crop); index++) {
 			ret = mt9m114_write(client, crop[index].reg, crop[index].width, crop[index].value);
 			if (ret)
-				goto standby;
+				return ret;
 		}
 	}
 	/* Choose the test pattern or normal mode before issuing Change-Config. */
@@ -282,37 +299,44 @@ static int mt9m114_test_stream(struct i2c_client *client)
 	if (!ret)
 		ret = mt9m114_set_state(client, MT9M114_CHANGE_CONFIG, MT9M114_STREAMING);
 	if (ret)
-		goto standby;
+		return ret;
 	ret = mt9m114_read(client, 0xc84c, 1, &mode);
 	if (ret || mode != (scene ? 0x00 : 0x02)) {
-		ret = ret ? ret : -EIO;
-		goto standby;
+		return ret ? ret : -EIO;
 	}
 	if (scene_manual) {
 		ret = mt9m114_scene_exposure_readback(client);
 		if (ret)
-			goto standby;
+			return ret;
 	}
 
 	ret = mt9m114_read(client, MT9M114_PORT_OUTPUT_CONTROL, 2, &output);
 	if (ret)
-		goto standby;
-	if ((output & 0x7) != 1 || (output & MT9M114_CONTINUOUS_CLOCK)) {
-		ret = -EIO;
-		goto standby;
-	}
+		return ret;
+	if ((output & 0x7) != 1 || (output & MT9M114_CONTINUOUS_CLOCK))
+		return -EIO;
 	ret = mt9m114_read(client, MT9M114_OUTPUT_WIDTH, 2, &width);
 	if (!ret)
 		ret = mt9m114_read(client, MT9M114_OUTPUT_HEIGHT, 2, &height);
 	if (ret)
-		goto standby;
+		return ret;
 	if (width != (small_frame ? MT9M114_SMALL_SIZE : 640) ||
-	    height != (small_frame ? MT9M114_SMALL_SIZE : 480)) {
-		ret = -EIO;
-		goto standby;
-	}
+	    height != (small_frame ? MT9M114_SMALL_SIZE : 480))
+		return -EIO;
 	dev_info(dev, "sensor reported streaming state 0x31 in %ux%u RAW10 %s mode, port control %#06x\n",
 		 width, height, scene ? "live-scene" : "color-bar", output);
+	return 0;
+}
+
+static int mt9m114_test_stream(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	u16 before, after, standby_counter, standby_later;
+	int ret, stop;
+
+	ret = mt9m114_start_stream(client);
+	if (ret)
+		goto standby;
 	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &before);
 	if (ret)
 		goto standby;
@@ -345,6 +369,46 @@ standby:
 	return ret;
 }
 
+int mt9m114_managed_start(void)
+{
+	int ret = -ENODEV;
+
+	mutex_lock(&managed_lock);
+	if (managed_sensor) {
+		if (managed_streaming) {
+			ret = -EBUSY;
+		} else {
+			mt9m114_toggle_reset(i2c_get_clientdata(managed_sensor));
+			msleep(50);
+			ret = mt9m114_start_stream(managed_sensor);
+			if (ret)
+				mt9m114_set_state(managed_sensor, MT9M114_ENTER_STANDBY, MT9M114_STANDBY);
+			else
+				managed_streaming = true;
+		}
+	}
+	mutex_unlock(&managed_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt9m114_managed_start);
+
+int mt9m114_managed_stop(void)
+{
+	int ret = -ENODEV;
+
+	mutex_lock(&managed_lock);
+	if (managed_sensor && managed_streaming) {
+		ret = mt9m114_set_state(managed_sensor, MT9M114_ENTER_STANDBY, MT9M114_STANDBY);
+		if (!ret) {
+			managed_streaming = false;
+			dev_info(&managed_sensor->dev, "managed capture verified sensor standby\n");
+		}
+	}
+	mutex_unlock(&managed_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt9m114_managed_stop);
+
 static int mt9m114_id_probe(struct i2c_client *client)
 {
 	u16 chip_id;
@@ -354,7 +418,9 @@ static int mt9m114_id_probe(struct i2c_client *client)
 		return -EOPNOTSUPP;
 	if (stream_test && !reset_gpio)
 		return dev_err_probe(&client->dev, -EINVAL, "stream test requires verified reset GPIO\n");
-	if (scene && (!stream_test || small_frame))
+	if (managed && (!reset_gpio || stream_test || small_frame))
+		return dev_err_probe(&client->dev, -EINVAL, "managed mode requires verified reset and the full-size sensor mode\n");
+	if (scene && ((!stream_test && !managed) || small_frame))
 		return dev_err_probe(&client->dev, -EINVAL, "live scene requires the full-size stream test\n");
 	if (scene_manual && !scene)
 		return dev_err_probe(&client->dev, -EINVAL, "manual exposure requires live-scene mode\n");
@@ -387,7 +453,28 @@ static int mt9m114_id_probe(struct i2c_client *client)
 		if (ret)
 			return dev_err_probe(&client->dev, ret, "bounded stream test failed\n");
 	}
+	if (managed) {
+		mutex_lock(&managed_lock);
+		if (managed_sensor)
+			ret = -EBUSY;
+		else
+			managed_sensor = client;
+		mutex_unlock(&managed_lock);
+		return ret;
+	}
 	return 0;
+}
+
+static void mt9m114_id_remove(struct i2c_client *client)
+{
+	mutex_lock(&managed_lock);
+	if (managed_sensor == client) {
+		if (managed_streaming)
+			mt9m114_set_state(client, MT9M114_ENTER_STANDBY, MT9M114_STANDBY);
+		managed_streaming = false;
+		managed_sensor = NULL;
+	}
+	mutex_unlock(&managed_lock);
 }
 
 static const struct acpi_device_id mt9m114_id_matches[] = {
@@ -401,6 +488,7 @@ static struct i2c_driver mt9m114_id_driver = {
 		.acpi_match_table = mt9m114_id_matches,
 		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 	},
+	.remove = mt9m114_id_remove,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0)
 	.probe_new = mt9m114_id_probe,
 #else

@@ -56,4 +56,18 @@ int atomisp_byt_pm_inspect_config(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_handoff(struct atomisp_byt_pm *pm);
 int atomisp_byt_pm_confirm_fault_off(struct atomisp_byt_pm *pm);
 
+#define ATOMISP_VGA_WIDTH 640
+#define ATOMISP_VGA_HEIGHT 480
+#define ATOMISP_VGA_STRIDE (ATOMISP_VGA_WIDTH * 2)
+#define ATOMISP_VGA_BYTES (ATOMISP_VGA_STRIDE * ATOMISP_VGA_HEIGHT)
+
+/* Sensor start runs with the receiver ready. Stop runs after ISP quiescence. */
+struct atomisp_vga_capture {
+	void *pixels;
+	int (*start_sensor)(void);
+	int (*stop_sensor)(void);
+};
+
+int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture);
+
 #endif

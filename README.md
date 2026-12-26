@@ -1,6 +1,6 @@
-# Linux camera driver for the HP Pavilion x2 10-n053na
+# Intel AtomISP Linux camera driver and tests
 
-This repository contains an experimental Linux webcam driver and diagnostic tools for the built-in MT9M114 camera on the HP Pavilion x2 Detachable 10-n053na. The driver uses the Intel Atom Image Signal Processor (AtomISP) on Bay Trail and exposes a Video4Linux2 (V4L2) capture device. Real snapshots and short live streams were tested on the retail tablet listed below.
+This repository contains an experimental Linux webcam driver and diagnostic tools for the Intel Atom Image Signal Processor (AtomISP). The current driver exposes a Video4Linux2 (V4L2) device on the **HP Pavilion x2 Detachable 10-n053na**, a Bay Trail tablet with a built-in MT9M114 camera. We have verified real snapshots and short live streams on this model and welcome testers and maintainers who want to help bring up cameras on other Intel Atom devices.
 
 ## Tested hardware
 
@@ -15,22 +15,7 @@ This repository contains an experimental Linux webcam driver and diagnostic tool
 | Camera | Built-in MT9M114 sensor, firmware device ID `INT33F0` |
 | Linux environment | Debian 12 (Bookworm), kernel `6.1.0-59-amd64` |
 
-The retail model and product number are matched against the tablet's firmware and the [Laptops Direct product listing](https://www.laptopsdirect.co.uk/hewlett-packard-a1-refurbished-hp-10-n053na-intel-atom-z3736f-1.33ghz-2gb-3-a1-m4s67ea-w8/version.asp).
-
-## Where to look for a used tablet
-
-**List published 26 December 2026.** Stock status reflects what the sellers' sites showed at publication and can change. The exact model is the **HP Pavilion x2 Detachable 10-n053na (`M4S67EA#ABU`)**. If buying to test this driver, ask the seller for the product number and system board ID from the firmware's System Information screen. The project verified capture on board `815D` in the configuration above. The related models below have no recorded driver test in this project.
-
-| Region | Reseller | Listing or stock status at publication |
-| --- | --- | --- |
-| United States | [PayMore](https://paymore.com/shop/category/laptops/) | Local used-electronics stores. No matching tablet stock confirmed. |
-| United States | [Newegg](https://www.newegg.com/hp-pavilion-touch-screen-intel-atom-z3736f-intel-hd-graphics-2gb-memory-64-gb-emmc-ssd/p/N82E16834264501) | Refurbished `10-n023dx` marked out of stock. |
-| United States | [Pawn America](https://www.pawnamerica.com/Product/Id/7546) | Used `10-k077nr` marked sold out. |
-| Canada | [PayMore Canada](https://paymore.ca/locations/) | Local used-electronics stores. No matching tablet stock confirmed. |
-| France | [Fnac](https://www.fnac.com/Tablette-PC-HP-Pavilion-x2-10-n208nf-10-1-Tactile/a8967523/w-4) | `10-n208nf` marked unavailable online and in stores. |
-| Australia | [Cash Converters](https://www.cashconverters.com.au/shop) | Second-hand stores and online shop. No matching tablet stock confirmed. |
-| New Zealand | [Cash Converters](https://www.cashconverters.co.nz/buy/) | Second-hand stores and online shop. No matching tablet stock confirmed. |
-| Japan | [Thanks Electronic](https://thanks-electronic.com/?pid=103595703) | Used `10-n000` series variant listed at ¥66,308 with a 30-day functional warranty. The shop confirms stock by email. |
+If you are looking for the tested tablet, match product number `M4S67EA#ABU` and system board `815D` on the listing or the firmware's System Information screen.
 
 ## What works on Linux
 
@@ -65,8 +50,13 @@ The read-only script requires no administrator privileges. It checks sensor enum
 - The [MT9M114 sensor module](tests/sensor/README.md) identifies and configures the physical camera.
 - The [diagnostic index](tests/README.md) covers the separate registration, firmware, power and interrupt tests.
 
-## Contributing
+## Help support more Intel Atom devices
 
-Share reusable tests and fixes verified on hardware. Include the kernel version, generic hardware model, and the result of the relevant test. Review each staged change before publishing. Keep hostnames, network addresses, serial numbers, credentials, personal paths, raw logs, firmware dumps, and camera captures out of the repository.
+The capture driver is currently restricted to board `815D`. Other Intel Atom tablets and laptops, including other Bay Trail systems, are welcome as candidates. Camera support depends on how the firmware exposes the imaging unit, the sensor model, and the board's power and camera wiring. Begin with the read-only diagnostic on the stock kernel.
+
+- [Report hardware or a test result](https://github.com/neilrichins/atomisp-camera-tests/issues/new?template=hardware-report.md) for a device you can identify or test. Reports from working cameras and from devices with no detected camera are both useful.
+- [Volunteer as a tester, contributor, or maintainer](https://github.com/neilrichins/atomisp-camera-tests/issues/new?template=help-with-the-project.md). Tell us what hardware or areas you can help with. You can help review a change or reproduce a result before taking on ongoing maintenance.
+
+See the [contribution guide](CONTRIBUTING.md) for the diagnostic, test reporting, and pull request process.
 
 Code is licensed under GPL-2.0-only.

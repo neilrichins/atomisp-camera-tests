@@ -19,11 +19,11 @@ If you are looking for the tested tablet, match product number `M4S67EA#ABU` and
 
 ## Why some Bay Trail boards need the graphics patch
 
-EasyNetDev's package uses Dynamic Kernel Module Support (DKMS) to build the stock AtomISP staging driver for supported kernels. That driver discovers the camera's imaging processor as a standalone Peripheral Component Interconnect (PCI) device. Boards that expose the processor this way can use that discovery path. [EasyNetDev package](https://github.com/EasyNetDev/atomisp-6.10-dkms) · [Driver notes](https://github.com/EasyNetDev/atomisp-6.10-dkms/blob/main/atomisp/6.12/drivers/staging/media/atomisp/TODO)
+**Try EasyNetDev first** if `./tests/check-camera.sh` reports `Bay Trail AtomISP PCI device enumerated: yes` and the package supports your kernel. EasyNetDev uses Dynamic Kernel Module Support (DKMS) to build the stock AtomISP staging driver, which discovers the camera processor as a standalone Peripheral Component Interconnect (PCI) device. [EasyNetDev package and kernel compatibility](https://github.com/EasyNetDev/atomisp-6.10-dkms) · [Driver notes](https://github.com/EasyNetDev/atomisp-6.10-dkms/blob/main/atomisp/6.12/drivers/staging/media/atomisp/TODO)
 
 The HP Pavilion x2 board `815D` describes its camera processor as `ISP0`, a child of the Intel graphics device in the Advanced Configuration and Power Interface (ACPI) tables. This puts the processor outside the stock driver's PCI discovery path. Our `i915` graphics patch claims the imaging processor through that child so the capture driver can use it. [Graphics ownership and hardware test results](tests/ownership/README.md)
 
-On the HP, `./tests/check-camera.sh` reports `yes` for the AtomISP firmware node under graphics and `no` for a Bay Trail AtomISP PCI device. Use the diagnostic to record how your board exposes the processor when reporting another model.
+On the HP, the diagnostic reports `yes` for the AtomISP firmware node under graphics and `no` for a Bay Trail AtomISP PCI device. For that configuration on board `815D`, follow our [supervised installation guide](INSTALL.md). Use the diagnostic to record how your board exposes the processor when reporting another model.
 
 ## What works on Linux
 

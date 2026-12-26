@@ -56,7 +56,15 @@ v4l2-ctl -d "$node" --set-fmt-video=width=640,height=480,pixelformat=BA10
 
 In the 720p mode, the larger firmware buffers span two second-level page tables in the imaging unit's memory-management unit. The video device continues to offer 640 × 480 in continuous mode. [Linux page-table implementation](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/mmu/isp_mmu.c) · [Linux sensor timing table](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/mt9m114.h)
 
-On HP board `815D` with Debian kernel `6.1.0-59-amd64`, two separate 720p opens returned identical 1,843,200-byte snapshots. Both contained eight complete color bars and all 921,600 valid Bayer samples. In the same supervised boot, the 640 × 480 snapshots taken before and after the 720p opens matched byte for byte, and a subsequent continuous run delivered 60 complete 640 × 480 frames. The kernel verified firmware termination and sensor standby after all five runs. An earlier 720p burst attempt returned one full frame and timed out waiting for another. The 720p snapshot path now requests one firmware frame per capture.
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, two separate 720p opens returned identical 1,843,200-byte snapshots. Both contained eight complete color bars and all 921,600 valid Bayer samples. In the same supervised boot, the 640 × 480 snapshots taken before and after the 720p opens matched byte for byte, and a subsequent continuous run delivered 60 complete 640 × 480 frames. The kernel verified firmware termination and sensor standby after all five runs. The 720p snapshot path requests one firmware frame per capture.
+
+### Experimental two-frame 720p result
+
+The earlier burst and a two-frame trial both returned one complete 720p color-bar frame. The two-frame trial put both output buffers within one second-level page table and both serial input buffers within another. Tracing showed that firmware consumed both output descriptors and returned only the first. At timeout the receiver capture unit had counted 1,472 long packets and the acquisition unit had counted 736. Check the payload size when reproducing a capture test. In the two-frame trial, `v4l2-ctl` printed `select timeout` and exited with status zero after writing just one frame.
+
+Deferring validation and delivery to userspace until after firmware shutdown gave the same descriptor and packet counts. The first buffer contained all 720 rows. The unreturned second buffer held eight complete rows, and its other 911,360 samples still held their original fill values. The trial withheld both buffers from userspace because the pair did not complete.
+
+A repeat queued both descriptors before the pipeline and sensor started. The packet counts and eight-row cutoff matched the deferred-validation trial. Firmware termination and sensor standby were verified after both captures. Continuous capture remains available at 640 × 480.
 
 ## Capture a live scene
 

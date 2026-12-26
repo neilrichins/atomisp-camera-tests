@@ -133,6 +133,8 @@ Check for two `STREAMOFF succeeded` reports and two `AtomISP streaming completed
 
 The `v0.1.0-test.2` modules captured matching reference color-bar snapshots at both resolutions and streamed 75 complete color-bar frames at 1280 × 720 and 60 at 640 × 480. With the same live sensor bind, the device then streamed 347 frames over 12.027 seconds at 1280 × 720, switched to 319 frames over 5.006 seconds at 640 × 480, and returned to 1280 × 720 for 145 frames over 5.006 seconds. None of the live runs reported a sequence gap. The longest gaps in the two 720p runs were 36.4 and 43.5 milliseconds. The capture command used 15.3% and 11.4% aggregate processor time in those runs. All seven captures verified firmware termination, memory mapping restoration, and sensor standby.
 
+For the endurance test, load the video module with `continuous=1 stream_seconds=75` and pass `60` as the checker's duration. This leaves time for stream startup and shutdown. With the released modules and the same sensor bind, the first 1280 × 720 live run delivered 1,728 frames over 60.000 seconds, and a fresh open delivered 1,728 over 60.017 seconds. Both ran at approximately 28.8 frames per second with zero sequence gaps. The longest intervals were 36.8 and 41.3 milliseconds. Aggregate processor utilization was 10.7% and 9.8% during the respective capture commands. Both streams stopped cleanly, with firmware termination, memory mapping restoration, and sensor standby verified.
+
 ## Live color preview with FFplay
 
 Use the supervised streaming setup above. Choose the sensor's built-in color bars to check color conversion or its managed live-scene mode to view the camera. Set `node` to the diagnostic device and run the pipeline from this directory in a Bash shell with access to a graphical display. Capture requires root privileges. FFmpeg and FFplay can run as your desktop user.
@@ -206,7 +208,7 @@ sudo insmod "$loopback_module" devices=1 exclusive_caps=1 max_buffers=4 card_lab
 v4l2-ctl --list-devices
 ```
 
-Set `sensor` to the `AtomISP VGA diagnostic` device and `loopback` to `AtomISP-Webcam`. Start the bridge in one terminal. It converts 640 × 480 BA10 to packed YUYV in userspace and stops after 360 input frames by default. Pass `720` as the fourth argument to allow more startup time for Cheese. The camera capture itself requires root. Give the app's user access to the loopback using your distribution's normal video-device permissions.
+Set `sensor` to the `AtomISP VGA diagnostic` device and `loopback` to `AtomISP-Webcam`. Start the bridge in one terminal. It converts BA10 to packed YUYV in userspace and defaults to 640 × 480 with a limit of 360 input frames. Pass `720` as the fourth argument to allow more startup time for Cheese. The camera capture itself requires root. Give the app's user access to the loopback using your distribution's normal video-device permissions.
 
 ```bash
 sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16 720
@@ -221,6 +223,21 @@ ffplay -an -f video4linux2 -input_format yuyv422 -video_size 640x480 -framerate 
 ```
 
 Close the app and let the bridge finish before restarting the preview or unloading the modules. Set the frame rate again after starting each bridge run. Cheese can also open the loopback with `cheese --device="$loopback"`, but its preview can stall after the first frame. [Cheese device selection](https://manpages.debian.org/bookworm/cheese/cheese.1.en.html)
+
+### Preview 1280 × 720 through the loopback
+
+Pass `1280x720` after the input frame count. The bridge converts every second camera frame at this resolution. Start FFplay while the bridge is active. The loopback's advertised rate and FFplay's request are 14 frames per second.
+
+```bash
+sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16 540 1280x720
+```
+
+```bash
+sudo v4l2-ctl -d "$loopback" --set-parm=14
+ffplay -an -f video4linux2 -input_format yuyv422 -video_size 1280x720 -framerate 14 "$loopback"
+```
+
+In the supervised HP test, FFplay opened the loopback as an ordinary user on an isolated X11 display. It decoded 241 distinct live 1280 × 720 YUYV frames over 16.833 seconds, at about 14.3 frames per second. The longest interval was 244 milliseconds. Aggregate processor utilization during the preview command was 62.6%, including capture, conversion, the loopback writer, and FFplay. No preview frames were saved. The driver verified firmware termination and sensor standby after the producer stopped.
 
 For a longer supervised live preview, load the video module with `continuous=1 stream_seconds=90` and pass `3480` as the bridge's frame count. Keep the one-time boot, watchdog, and stock fallback in place.
 

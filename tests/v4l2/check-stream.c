@@ -15,6 +15,7 @@
 #include <linux/videodev2.h>
 
 #define BUFFER_COUNT 4
+#define MAX_TEST_SECONDS 60
 #define US_PER_SECOND 1000000ULL
 
 struct mapping {
@@ -143,7 +144,7 @@ int main(int argc, char **argv)
 	if (argc != 3)
 		goto usage;
 	seconds = strtoul(argv[2], &end, 10);
-	if (*end || seconds < 1 || seconds > 15)
+	if (*end || seconds < 1 || seconds > MAX_TEST_SECONDS)
 		goto usage;
 	fd = open(argv[1], O_RDWR | O_NONBLOCK);
 	if (fd < 0) {
@@ -183,6 +184,6 @@ out:
 	free(previous);
 	return result;
 usage:
-	fprintf(stderr, "Usage: %s DEVICE SECONDS (1–15)\n", argv[0]);
+	fprintf(stderr, "Usage: %s DEVICE SECONDS (1-%d)\n", argv[0], MAX_TEST_SECONDS);
 	return EXIT_FAILURE;
 }

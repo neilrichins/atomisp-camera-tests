@@ -181,3 +181,9 @@ On the same HP and kernel, both descriptors matched. Each frame contained 480 co
 Replace `trial-firmware-copy-vga` with `trial-firmware-copy-vga-burst` in the same supervised command. The two descriptors alternate. The test validates each frame after its buffer is returned and refills both the frame's marker and descriptor before that buffer can be handed back to firmware. The `raw-copy burst completed` line reports the count and the elapsed time between the first and last descriptor acknowledgements.
 
 On the HP, all 24 descriptors returned in the expected order, and all 480 rows of each frame passed validation. The first and last acknowledgements were approximately 329 milliseconds apart. The receiver reported `0x200`. Stream-stop still timed out and firmware termination reached the expected idle state before the reset and register rollback.
+
+### Restart without rebooting Linux
+
+After the sensor module has been unloaded and the log confirms firmware termination and register restoration, issue `read-mmu-bases` and check that both page-table bases are zero. Issue `suspend`, wait for the verified shutdown, then issue `resume` and wait for the verified port-mask restore. Run the bounded color-bar capture again in the same boot.
+
+On the HP, this sequence returned another complete 640 × 480 frame. It verifies restart after an imaging-unit power cycle in the same Linux session.

@@ -31,7 +31,10 @@ struct atomisp_vga_video {
 static struct atomisp_vga_video vga;
 static bool continuous;
 module_param(continuous, bool, 0444);
-MODULE_PARM_DESC(continuous, "Enable supervised streaming for up to 20 seconds");
+MODULE_PARM_DESC(continuous, "Enable supervised streaming");
+static unsigned int stream_seconds = ATOMISP_VGA_DEFAULT_STREAM_SECONDS;
+module_param(stream_seconds, uint, 0444);
+MODULE_PARM_DESC(stream_seconds, "Continuous stream limit in seconds (default 20, maximum 90)");
 
 static int vga_open(struct file *file)
 {
@@ -188,6 +191,7 @@ static void vga_capture_work(struct work_struct *work)
 	int ret;
 
 	if (continuous) {
+		capture.stream_seconds = stream_seconds;
 		capture.should_stop = vga_should_stop;
 		capture.get_frame = vga_get_frame;
 		capture.frame_ready = vga_frame_ready;
@@ -250,6 +254,11 @@ static int __init vga_init(void)
 
 	if (!dmi_match(DMI_BOARD_NAME, "815D"))
 		return -ENODEV;
+	if (!stream_seconds || stream_seconds > ATOMISP_VGA_MAX_STREAM_SECONDS) {
+		pr_err("atomisp-vga: stream_seconds must be between 1 and %u\n",
+		       ATOMISP_VGA_MAX_STREAM_SECONDS);
+		return -EINVAL;
+	}
 
 	mutex_init(&vga.mutex);
 	spin_lock_init(&vga.buffers_lock);

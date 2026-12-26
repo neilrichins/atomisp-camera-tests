@@ -60,6 +60,8 @@ int atomisp_byt_pm_confirm_fault_off(struct atomisp_byt_pm *pm);
 #define ATOMISP_VGA_HEIGHT 480
 #define ATOMISP_VGA_STRIDE (ATOMISP_VGA_WIDTH * 2)
 #define ATOMISP_VGA_BYTES (ATOMISP_VGA_STRIDE * ATOMISP_VGA_HEIGHT)
+#define ATOMISP_VGA_DEFAULT_STREAM_SECONDS 20
+#define ATOMISP_VGA_MAX_STREAM_SECONDS 90
 
 struct atomisp_vga_destination {
 	void *pixels;
@@ -73,6 +75,7 @@ struct atomisp_vga_capture {
 	int (*stop_sensor)(void);
 	/* Supply all three callbacks for streaming, or pixels for a snapshot. */
 	void *context;
+	unsigned int stream_seconds;
 	bool (*should_stop)(void *context);
 	void (*get_frame)(void *context, struct atomisp_vga_destination *frame);
 	void (*frame_ready)(void *context, void *cookie, unsigned int sequence, u64 timestamp);

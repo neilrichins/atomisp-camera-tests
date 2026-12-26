@@ -23,7 +23,7 @@ If you are looking for the tested tablet, match product number `M4S67EA#ABU` and
 - **Live streaming.** Two supervised 10-second streams delivered 421 and 423 frames at roughly 42 frames per second with no gaps in the reported frame sequence. Both streams stopped cleanly, and the camera reopened without rebooting.
 - **Live preview.** FFplay displayed sensor color bars and a moving live scene after userspace conversion to packed 4:2:2 color (`yuyv422`). See the [preview procedure](tests/v4l2/README.md#live-color-preview-with-ffplay).
 - **Webcam device.** Cheese and FFplay opened the [YUYV loopback device](tests/v4l2/README.md#use-a-standard-webcam-app-through-a-loopback-device) on the HP as an ordinary user and displayed a moving live scene. FFmpeg independently read frames from the same device.
-- **Current scope.** The experimental hardware driver outputs raw 10-bit Bayer (`BA10`). Streaming is opt-in and limited to 20 seconds per run. Normal-boot installation remains unverified. Other Pavilion x2 models and board revisions have no recorded capture result in this repository.
+- **Current scope.** The experimental hardware driver outputs raw 10-bit Bayer (`BA10`). Streaming is opt-in and defaults to a 20-second limit. A supervised test can raise the limit with `stream_seconds`. Normal-boot installation remains unverified. Other Pavilion x2 models and board revisions have no recorded capture result in this repository.
 
 See the [capture procedure and hardware results](tests/v4l2/README.md#result).
 

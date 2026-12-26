@@ -122,7 +122,6 @@
 #define BYT_FW_COPY_FRAME_WIDTH 48
 #define BYT_FW_COPY_FRAME_HEIGHT 48
 #define BYT_FW_COPY_FRAME_STRIDE 256
-#define BYT_FW_VGA_STREAM_MS 20000
 #define BYT_FW_VGA_WIDTH ATOMISP_VGA_WIDTH
 #define BYT_FW_VGA_HEIGHT ATOMISP_VGA_HEIGHT
 #define BYT_FW_VGA_STRIDE ATOMISP_VGA_STRIDE
@@ -756,7 +755,7 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 	unsigned int timeout_ms = trial->copy_burst ? BYT_FW_COPY_BURST_MS : BYT_FW_COPY_FRAME_MS;
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	unsigned long next_snapshot = jiffies;
-	unsigned long stream_limit = jiffies + msecs_to_jiffies(BYT_FW_VGA_STREAM_MS);
+	unsigned long stream_limit = streaming ? jiffies + trial->capture->stream_seconds * HZ : 0;
 	unsigned int count = 0, timer_events = 0, completed = 0;
 	u64 first_done = 0, last_done = 0;
 	u32 previous_packets = U32_MAX, previous_status = U32_MAX;
@@ -2227,7 +2226,8 @@ int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture)
 	if (!capture || !capture->start_sensor || !capture->stop_sensor)
 		return -EINVAL;
 	if (capture->should_stop) {
-		if (!capture->get_frame || !capture->frame_ready)
+		if (!capture->get_frame || !capture->frame_ready ||
+		    !capture->stream_seconds || capture->stream_seconds > ATOMISP_VGA_MAX_STREAM_SECONDS)
 			return -EINVAL;
 	} else if (!capture->pixels) {
 		return -EINVAL;

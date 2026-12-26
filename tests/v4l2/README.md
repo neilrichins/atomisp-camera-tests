@@ -63,7 +63,7 @@ rmmod atomisp_vga_v4l2
 rmmod mt9m114_id_test
 ```
 
-Check for two `STREAMOFF succeeded` reports and two `AtomISP streaming completed` lines with result `0`. Confirm firmware termination and sensor standby after both streams. The streaming trial has a 20-second limit per stream start and reports a queue error if the limit expires. When the application has no buffer queued, the driver discards the frame and leaves a gap in V4L2 sequence numbers.
+Check for two `STREAMOFF succeeded` reports and two `AtomISP streaming completed` lines with result `0`. Confirm firmware termination and sensor standby after both streams. The default streaming limit is 20 seconds per stream start. The `stream_seconds` module parameter accepts 1 through 90 for supervised tests. The driver reports a queue error if the limit expires. When the application has no buffer queued, the driver discards the frame and leaves a gap in V4L2 sequence numbers.
 
 ## Live color preview with FFplay
 
@@ -109,13 +109,17 @@ Set `sensor` to the `AtomISP VGA diagnostic` device and `loopback` to `AtomISP-W
 sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16 720
 ```
 
-While the bridge runs, open the loopback in Cheese or FFplay from another terminal. With `exclusive_caps=1`, the loopback advertises capture support after the bridge starts writing. The imaging-unit stream still has its 20-second limit. Close the app and wait for the bridge to exit before unloading the loopback and camera modules. [v4l2loopback options](https://sources.debian.org/src/v4l2loopback/0.12.7-2/README.md) · [Cheese device selection](https://manpages.debian.org/bookworm/cheese/cheese.1.en.html) · [FFplay Video4Linux2 input](https://ffmpeg.org/ffplay-all.html#video4linux2_002c-v4l2)
+While the bridge runs, open the loopback in Cheese or FFplay from another terminal. With `exclusive_caps=1`, the loopback advertises capture support after the bridge starts writing. Close the app and wait for the bridge to exit before unloading the loopback and camera modules. [v4l2loopback options](https://sources.debian.org/src/v4l2loopback/0.12.7-2/README.md) · [Cheese device selection](https://manpages.debian.org/bookworm/cheese/cheese.1.en.html) · [FFplay Video4Linux2 input](https://ffmpeg.org/ffplay-all.html#video4linux2_002c-v4l2)
 
 ```bash
 cheese --device="$loopback"
 # FFplay can also open the same device.
 ffplay -an -f video4linux2 -input_format yuyv422 -video_size 640x480 "$loopback"
 ```
+
+For a longer supervised live preview, load the video module with `continuous=1 stream_seconds=90` and pass `3480` as the bridge's frame count. On the tested camera, that count allows time for Cheese to start and then receive at least a minute of live frames. Keep the one-time boot, watchdog, and stock fallback in place.
+
+For repeated runs with the dedicated Debian `v4l2loopback` 0.12.7 device, close Cheese and let the bridge finish, then unload and reload only `v4l2loopback` with the options above. Recheck the virtual device number before starting the bridge again. With this module version and the FFmpeg writer, exclusive mode can leave the virtual device without output capability after both clients close. The AtomISP driver and sensor modules can stay loaded throughout the sequence.
 
 ## Architecture
 
@@ -138,3 +142,9 @@ A separate local webcam test used Debian's `v4l2loopback` 0.12.7 module. On the 
 A short synthetic feed reproduced Cheese 43.0's `No device found` message. With an active synthetic producer, its camera pipeline started about seven seconds after launch. A subsequent hardware trial raised the bridge's input frame limit from 360 to 720. Cheese opened the loopback as an ordinary user and displayed the expected 640 × 480 color bars and a live scene in separate runs. The imaging-unit runs lasted 10.59 and 16.92 seconds, with firmware termination and sensor standby verified after both. Browser compatibility remains unverified.
 
 A separate live repeat verified that Cheese's preview kept refreshing. Cheese started streaming from the loopback about seven seconds after launch. Four samples from the rendered preview, taken at roughly one-second intervals, showed visible scene changes. The imaging unit ran for 17.04 seconds and again verified firmware termination and sensor standby.
+
+## Sustained Cheese preview and reopen results
+
+With `stream_seconds=90`, Cheese received 1,079 complete 640 × 480 frames over 76.13 seconds at about 14 frames per second. After startup, the reported frame sequence had no gaps and the longest interval between delivered frames was 101.7 milliseconds. Rendered preview samples taken about 20 seconds apart showed scene changes.
+
+The physical camera then stopped and restarted three times in the same boot with its modules still loaded. Only the dedicated virtual webcam device was recreated between runs. Cheese received 196 and 197 complete frames over about 13.8 seconds on the first two reopens. On the third, Cheese opened the virtual device and dequeued one frame before its preview stalled. The imaging unit still completed 721 frames over 16.94 seconds during that run. Firmware termination and sensor standby were verified after all four runs. Repeated Cheese reopen remains intermittent.

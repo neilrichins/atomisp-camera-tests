@@ -187,3 +187,9 @@ On the HP, all 24 descriptors returned in the expected order, and all 480 rows o
 After the sensor module has been unloaded and the log confirms firmware termination and register restoration, issue `read-mmu-bases` and check that both page-table bases are zero. Issue `suspend`, wait for the verified shutdown, then issue `resume` and wait for the verified port-mask restore. Run the bounded color-bar capture again in the same boot.
 
 On the HP, this sequence returned another complete 640 × 480 frame. It verifies restart after an imaging-unit power cycle in the same Linux session.
+
+### Opt-in live-scene export
+
+For a live scene, use `trial-firmware-copy-vga-scene` and add `scene=1 scene_manual=1` to the sensor module command. Use a lit subject and the same supervised boot. Mount the kernel debug filesystem (debugfs) at `/sys/kernel/debug` if it is absent. After the capture and reset, read `/sys/kernel/debug/atomisp_scene_raw` as root. The file is read-only and available for one export per driver lifetime. It contains 614,400 bytes of unpacked 10-bit green-red-blue-green (GRBG) Bayer data, one little-endian 16-bit word per sample. The test saves the final frame from a 24-frame burst and logs validation statistics without dumping live-scene pixels. [Linux Bayer sample layout](https://www.kernel.org/doc/html/v6.1/userspace-api/media/v4l/pixfmt-srggb10.html)
+
+The HP returned and exported an identifiable 640 × 480 scene under room lighting. The 450-line integration time and gain code `0x1060` were confirmed by sensor readback. The stream-stop event still timed out and firmware termination reached idle before reset. Reboot to the stock entry after a supervised capture to release the diagnostic file and trial modules.

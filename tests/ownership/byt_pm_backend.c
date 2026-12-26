@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/acpi.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dmi.h>
 #include <linux/firmware.h>
@@ -163,6 +164,9 @@
 #define BYT_CSI_OBSERVE_MS 3000
 
 static DEFINE_MUTEX(owner_lock);
+static DEFINE_MUTEX(scene_lock);
+static struct debugfs_blob_wrapper scene_frame;
+static struct dentry *scene_file;
 static struct atomisp_byt_pm *owner;
 static struct {
 	struct resource *window;
@@ -564,6 +568,8 @@ struct byt_mmu_trial {
 	bool copy_vga;
 	bool copy_pair;
 	bool copy_burst;
+	bool copy_scene;
+	unsigned int burst_completed;
 	void *burst_descriptors[2];
 	struct page **burst_frames[2];
 	bool frame_returned;
@@ -722,7 +728,7 @@ static void byt_fw_trace_copy(struct byt_mmu_trial *trial, void __iomem *dmem, c
 }
 
 static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, bool returned,
-			       bool vga, unsigned int frame_number);
+			       bool vga, unsigned int frame_number, bool scene);
 
 static void byt_fw_prepare_frame(struct page **frame, unsigned int page_count)
 {
@@ -823,7 +829,8 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 					/* Only the other buffer can be owned by the firmware now. */
 					for (unsigned int index = 0; index < BYT_FW_VGA_FRAME_PAGES; index++)
 						clflush_cache_range(page_address(returned[index]), PAGE_SIZE);
-					ret = byt_fw_report_frame(pm, returned, true, true, completed + 1);
+					ret = byt_fw_report_frame(pm, returned, true, true, completed + 1,
+								  trial->copy_scene);
 					if (ret)
 						break;
 					if (completed + ARRAY_SIZE(descriptors) < target) {
@@ -837,7 +844,8 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 						clflush_cache_range(buffer, PAGE_SIZE);
 					}
 				}
-				if (++completed == target)
+				trial->burst_completed = ++completed;
+				if (completed == target)
 					break;
 				frame_event = false;
 			}
@@ -1806,7 +1814,7 @@ static u16 byt_fw_frame_sample(struct page **frame, unsigned int stride, unsigne
 }
 
 static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, bool returned,
-			       bool vga, unsigned int frame_number)
+			       bool vga, unsigned int frame_number, bool scene)
 {
 	unsigned int unchanged = 0, out_of_range = 0, complete_rows = 0;
 	unsigned int width = vga ? BYT_FW_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH;
@@ -1839,10 +1847,10 @@ static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, b
 		}
 		complete_rows += complete;
 	}
-	pci_info(pm->graphics, "AtomISP color-bar output: %ux%u returned=%u complete_rows=%u unchanged=%u out-of-range=%u min=%u max=%u frame=%u\n",
-		 width, height, returned, complete_rows, unchanged, out_of_range, minimum, maximum,
+	pci_info(pm->graphics, "AtomISP %s output: %ux%u returned=%u complete_rows=%u unchanged=%u out-of-range=%u min=%u max=%u frame=%u\n",
+		 scene ? "scene" : "color-bar", width, height, returned, complete_rows, unchanged, out_of_range, minimum, maximum,
 		 frame_number);
-	for (unsigned int row = 0; frame_number == 1 && row < preview_height; row++) {
+	for (unsigned int row = 0; !scene && frame_number == 1 && row < preview_height; row++) {
 		unsigned int source_row = (row & ~1U) * (height / preview_height) + (row & 1);
 
 		/* Keep adjacent Bayer samples together when reducing the preview. */
@@ -1855,13 +1863,54 @@ static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, b
 		*bin2hex(hex, samples, preview_width * sizeof(u16)) = '\0';
 		pci_info(pm->graphics, "AtomISP color-bar row %02u %s\n", row, hex);
 	}
-	return returned && complete_rows == height && minimum != maximum ? 0 : -ENODATA;
+	return returned && complete_rows == height && (scene || minimum != maximum) ? 0 : -ENODATA;
+}
+
+static int byt_fw_export_scene(struct atomisp_byt_pm *pm, struct page **pages)
+{
+	const size_t size = BYT_FW_VGA_HEIGHT * BYT_FW_VGA_STRIDE;
+	struct dentry *file;
+	u8 *frame;
+	int ret = 0;
+
+	mutex_lock(&scene_lock);
+	if (scene_file) {
+		ret = -EEXIST;
+		goto unlock;
+	}
+	frame = kvmalloc(size, GFP_KERNEL);
+	if (!frame) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	for (unsigned int index = 0; index < BYT_FW_VGA_FRAME_PAGES; index++) {
+		void *page = page_address(pages[index]);
+
+		clflush_cache_range(page, PAGE_SIZE);
+		memcpy(frame + index * PAGE_SIZE, page, PAGE_SIZE);
+	}
+	scene_frame.data = frame;
+	scene_frame.size = size;
+	file = debugfs_create_blob("atomisp_scene_raw", 0400, NULL, &scene_frame);
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		scene_frame.data = NULL;
+		scene_frame.size = 0;
+		kvfree(frame);
+		goto unlock;
+	}
+	scene_file = file;
+	pci_info(pm->graphics, "AtomISP exported one 640x480 raw scene frame after cleanup\n");
+unlock:
+	mutex_unlock(&scene_lock);
+	return ret;
 }
 
 static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_pages,
 			       const u8 *payload, const u32 *startup, enum atomisp_fw_trial operation)
 {
-	bool copy_burst = operation == ATOMISP_FW_COPY_VGA_BURST;
+	bool copy_scene = operation == ATOMISP_FW_COPY_VGA_SCENE;
+	bool copy_burst = operation == ATOMISP_FW_COPY_VGA_BURST || copy_scene;
 	bool copy_pair = operation == ATOMISP_FW_COPY_VGA_PAIR || copy_burst;
 	bool copy_vga = operation == ATOMISP_FW_COPY_VGA || copy_pair;
 	bool copy_frame = operation == ATOMISP_FW_COPY_FRAME || copy_vga;
@@ -1878,6 +1927,7 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		.copy_vga = copy_vga,
 		.copy_pair = copy_pair,
 		.copy_burst = copy_burst,
+		.copy_scene = copy_scene,
 	};
 	struct page **pages;
 	const unsigned int descriptor_page = BYT_FW_PAGES + 3;
@@ -1963,6 +2013,12 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		kfree(pages);
 		return ret;
 	}
+	if (copy_scene && trial.burst_completed == BYT_FW_COPY_BURST_FRAMES) {
+		int export = byt_fw_export_scene(pm, trial.burst_frames[(trial.burst_completed - 1) % 2]);
+
+		if (!ret)
+			ret = export;
+	}
 	if (trial.output_queue && !copy_burst) {
 		bool intact = true;
 
@@ -1974,7 +2030,7 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		}
 		if (trial.frame_returned || (trial.copy_frame && !intact)) {
 			int frame_result = byt_fw_report_frame(pm, &pages[descriptor_page + 1],
-							      trial.frame_returned, copy_vga, 1);
+							      trial.frame_returned, copy_vga, 1, false);
 
 			if (!ret)
 				ret = frame_result;
@@ -1992,7 +2048,7 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		for (unsigned int index = second_descriptor_page + 1; index < count; index++)
 			clflush_cache_range(page_address(pages[index]), PAGE_SIZE);
 		frame_result = byt_fw_report_frame(pm, &pages[second_descriptor_page + 1],
-						  trial.second_frame_returned, true, 2);
+						  trial.second_frame_returned, true, 2, false);
 		if (!ret)
 			ret = frame_result;
 	}
@@ -2034,10 +2090,11 @@ int atomisp_byt_pm_trial_firmware(struct atomisp_byt_pm *pm, struct device *devi
 	if (operation == ATOMISP_FW_COPY_IDLE || operation == ATOMISP_FW_COPY_FRAME)
 		data_pages += BYT_FW_OUTPUT_PAGES + BYT_FW_COPY_INPUT_PAGES;
 	if (operation == ATOMISP_FW_COPY_VGA || operation == ATOMISP_FW_COPY_VGA_PAIR ||
-	    operation == ATOMISP_FW_COPY_VGA_BURST)
+	    operation == ATOMISP_FW_COPY_VGA_BURST || operation == ATOMISP_FW_COPY_VGA_SCENE)
 		data_pages += 1 + BYT_FW_VGA_FRAME_PAGES +
 			      BYT_FW_COPY_INPUT_COUNT * BYT_FW_VGA_INPUT_BUFFER_PAGES;
-	if (operation == ATOMISP_FW_COPY_VGA_PAIR || operation == ATOMISP_FW_COPY_VGA_BURST)
+	if (operation == ATOMISP_FW_COPY_VGA_PAIR || operation == ATOMISP_FW_COPY_VGA_BURST ||
+	    operation == ATOMISP_FW_COPY_VGA_SCENE)
 		data_pages += 1 + BYT_FW_VGA_FRAME_PAGES;
 
 	ret = request_firmware_direct(&firmware, BYT_FW_NAME, device);
@@ -2156,3 +2213,10 @@ module_init(atomisp_pm_buildcheck_init);
 #endif
 MODULE_DESCRIPTION("Bay Trail AtomISP power ownership backend");
 MODULE_LICENSE("GPL");
+
+static void __exit atomisp_pm_release_scene(void)
+{
+	debugfs_remove(scene_file);
+	kvfree(scene_frame.data);
+}
+module_exit(atomisp_pm_release_scene);

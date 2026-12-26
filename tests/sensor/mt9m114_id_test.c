@@ -20,6 +20,13 @@
 #define MT9M114_OUTPUT_WIDTH 0xc868
 #define MT9M114_OUTPUT_HEIGHT 0xc86a
 #define MT9M114_SMALL_SIZE 48
+#define MT9M114_AE_TRACK_ALGO 0xa804
+#define MT9M114_VIRTUAL_COARSE 0xc83c
+#define MT9M114_VIRTUAL_GAIN 0xc836
+#define MT9M114_CONFIG_FRAME_LINES 0xc812
+#define MT9M114_SENSOR_FRAME_LINES 0x300a
+#define MT9M114_SENSOR_COARSE 0x3012
+#define MT9M114_SENSOR_GAIN 0x305e
 #define MT9M114_CHANGE_CONFIG 0x28
 #define MT9M114_STREAMING 0x31
 #define MT9M114_ENTER_STANDBY 0x50
@@ -37,9 +44,17 @@ static bool small_frame;
 module_param(small_frame, bool, 0444);
 MODULE_PARM_DESC(small_frame, "Use a 48 x 48 crop in the bounded stream test");
 
+static bool scene;
+module_param(scene, bool, 0444);
+MODULE_PARM_DESC(scene, "Opt in to the live scene instead of the built-in color bars");
+
+static bool scene_manual;
+module_param(scene_manual, bool, 0444);
+MODULE_PARM_DESC(scene_manual, "Set a bounded manual exposure in live-scene mode");
+
 static unsigned int stream_observe_ms = 250;
 module_param(stream_observe_ms, uint, 0444);
-MODULE_PARM_DESC(stream_observe_ms, "Color bar streaming interval in milliseconds (250 to 2000)");
+MODULE_PARM_DESC(stream_observe_ms, "Sensor streaming interval in milliseconds (250 to 2000)");
 
 struct mt9m114_test_register {
 	u16 reg;
@@ -179,6 +194,47 @@ static int mt9m114_set_state(struct i2c_client *client, u8 next, u8 expected)
 	return -ETIMEDOUT;
 }
 
+static int mt9m114_scene_exposure(struct i2c_client *client)
+{
+	const u16 coarse = 450;
+	const u16 analogue_gain = 64;
+	u16 configured_lines;
+	int ret;
+
+	ret = mt9m114_read(client, MT9M114_CONFIG_FRAME_LINES, 2, &configured_lines);
+	if (ret || configured_lines < coarse + 2)
+		return ret ? ret : -ERANGE;
+	ret = mt9m114_write(client, MT9M114_AE_TRACK_ALGO, 2, 0);
+	if (!ret)
+		ret = mt9m114_write(client, MT9M114_VIRTUAL_COARSE, 2, coarse);
+	if (!ret)
+		ret = mt9m114_write(client, MT9M114_VIRTUAL_GAIN, 2, analogue_gain);
+	if (!ret)
+		dev_info(&client->dev, "live exposure requested %u lines within configured frame length %u\n",
+			 coarse, configured_lines);
+	return ret;
+}
+
+static int mt9m114_scene_exposure_readback(struct i2c_client *client)
+{
+	u16 virtual_coarse, virtual_gain, frame_lines, actual_coarse, actual_gain;
+	int ret;
+
+	ret = mt9m114_read(client, MT9M114_VIRTUAL_COARSE, 2, &virtual_coarse);
+	if (!ret)
+		ret = mt9m114_read(client, MT9M114_VIRTUAL_GAIN, 2, &virtual_gain);
+	if (!ret)
+		ret = mt9m114_read(client, MT9M114_SENSOR_FRAME_LINES, 2, &frame_lines);
+	if (!ret)
+		ret = mt9m114_read(client, MT9M114_SENSOR_COARSE, 2, &actual_coarse);
+	if (!ret)
+		ret = mt9m114_read(client, MT9M114_SENSOR_GAIN, 2, &actual_gain);
+	if (!ret)
+		dev_info(&client->dev, "live exposure readback: virtual=%u lines gain=%u physical=%u/%u lines gain code %#06x\n",
+			 virtual_coarse, virtual_gain, actual_coarse, frame_lines, actual_gain);
+	return ret;
+}
+
 static int mt9m114_test_stream(struct i2c_client *client)
 {
 	static const struct mt9m114_test_register crop[] = {
@@ -194,7 +250,7 @@ static int mt9m114_test_stream(struct i2c_client *client)
 		{ 0xc922, MT9M114_SMALL_SIZE / 5 - 1, 2 },
 	};
 	struct device *dev = &client->dev;
-	u16 before, after, standby_counter, standby_later, output, width, height;
+	u16 before, after, standby_counter, standby_later, output, width, height, mode;
 	int ret, stop;
 
 	ret = mt9m114_wait_command(client, false);
@@ -216,14 +272,27 @@ static int mt9m114_test_stream(struct i2c_client *client)
 				goto standby;
 		}
 	}
-	/* Program the documented solid color bars before issuing Change-Config. */
-	ret = mt9m114_write(client, 0xc84d, 1, 0x04);
+	/* Choose the test pattern or normal mode before issuing Change-Config. */
+	if (!scene)
+		ret = mt9m114_write(client, 0xc84d, 1, 0x04);
 	if (!ret)
-		ret = mt9m114_write(client, 0xc84c, 1, 0x02);
+		ret = mt9m114_write(client, 0xc84c, 1, scene ? 0x00 : 0x02);
+	if (!ret && scene_manual)
+		ret = mt9m114_scene_exposure(client);
 	if (!ret)
 		ret = mt9m114_set_state(client, MT9M114_CHANGE_CONFIG, MT9M114_STREAMING);
 	if (ret)
 		goto standby;
+	ret = mt9m114_read(client, 0xc84c, 1, &mode);
+	if (ret || mode != (scene ? 0x00 : 0x02)) {
+		ret = ret ? ret : -EIO;
+		goto standby;
+	}
+	if (scene_manual) {
+		ret = mt9m114_scene_exposure_readback(client);
+		if (ret)
+			goto standby;
+	}
 
 	ret = mt9m114_read(client, MT9M114_PORT_OUTPUT_CONTROL, 2, &output);
 	if (ret)
@@ -242,8 +311,8 @@ static int mt9m114_test_stream(struct i2c_client *client)
 		ret = -EIO;
 		goto standby;
 	}
-	dev_info(dev, "sensor reported streaming state 0x31 in %ux%u RAW10 color-bar mode, port control %#06x\n",
-		 width, height, output);
+	dev_info(dev, "sensor reported streaming state 0x31 in %ux%u RAW10 %s mode, port control %#06x\n",
+		 width, height, scene ? "live-scene" : "color-bar", output);
 	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &before);
 	if (ret)
 		goto standby;
@@ -285,6 +354,10 @@ static int mt9m114_id_probe(struct i2c_client *client)
 		return -EOPNOTSUPP;
 	if (stream_test && !reset_gpio)
 		return dev_err_probe(&client->dev, -EINVAL, "stream test requires verified reset GPIO\n");
+	if (scene && (!stream_test || small_frame))
+		return dev_err_probe(&client->dev, -EINVAL, "live scene requires the full-size stream test\n");
+	if (scene_manual && !scene)
+		return dev_err_probe(&client->dev, -EINVAL, "manual exposure requires live-scene mode\n");
 	if (stream_test && (stream_observe_ms < 250 || stream_observe_ms > 2000))
 		return dev_err_probe(&client->dev, -EINVAL, "stream observation must be between 250 and 2000 ms\n");
 

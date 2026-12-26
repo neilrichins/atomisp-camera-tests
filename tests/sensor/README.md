@@ -38,5 +38,9 @@ Set `small_frame=1` with `stream_test=1` to use a 48 × 48 crop of the legacy RA
 
 Use `stream_observe_ms=1600` to keep the color bars running while a separate receiver test requests shutdown. The default is 250 milliseconds, and the test accepts 250 through 2,000 milliseconds. On the same board, a 1,600-millisecond trial advanced the heartbeat by 113 and verified standby and `D3hot` afterward.
 
+### Opt-in live scene
+
+Add `scene=1` to the full-size bounded stream test to select normal sensor operation. Add `scene_manual=1` to set a 450-line exposure and twice-unity analog gain before streaming. The module checks the exposure against the configured frame length and reports the applied settings from sensor registers. Color bars remain the default. Use the [live-scene capture trial](../ownership/README.md#opt-in-live-scene-export) to retrieve the raw output from the imaging processor.
+
 - [Upstream sensor chip-ID check](https://github.com/torvalds/linux/blob/v7.2/drivers/media/i2c/mt9m114.c)
 - [Legacy sensor reset sequence](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/atomisp-mt9m114.c)

@@ -19,7 +19,7 @@ static const struct mt9m114_test_register mt9m114_vga_raw10[] = {
 	{ 0xc80c, 0x0001, 2 },
 	{ 0xc80e, 0x01c3, 2 },
 	{ 0xc810, 0x03f7, 2 },
-	{ 0xc812, 0x0500, 2 },
+	{ MT9M114_CONFIG_FRAME_LINES, MT9M114_VGA_FRAME_LINES, 2 },
 	{ 0xc814, 0x04e2, 2 },
 	{ 0xc816, 0x00e0, 2 },
 	{ 0xc818, 0x01e3, 2 },

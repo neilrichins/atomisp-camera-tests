@@ -40,7 +40,15 @@ Use `stream_observe_ms=1600` to keep the color bars running while a separate rec
 
 ### Opt-in live scene
 
-Add `scene=1` to the full-size bounded stream test to select normal sensor operation. Add `scene_manual=1` to set a 450-line exposure and twice-unity analog gain before streaming. The module checks the exposure against the configured frame length and reports the applied settings from sensor registers. Color bars remain the default. Use the [live-scene capture trial](../ownership/README.md#opt-in-live-scene-export) to retrieve the raw output from the imaging processor.
+Add `scene=1` to the full-size bounded stream test to select normal sensor operation. Add `scene_manual=1` to select manual exposure with a default of 450 lines and twice-unity analog gain. Color bars remain the default. Use the [live-scene capture trial](../ownership/README.md#opt-in-live-scene-export) to retrieve the raw output from the imaging processor.
+
+Set `scene_exposure_lines` when loading the sensor module or write a new value after stopping a managed capture. The accepted range is 1 to 1,278 lines in the 640 × 480 mode. A rejected write leaves the previous value in place. The setting applies at the start of the next capture, when the module also verifies it against the frame length read from the sensor. The sensor log records the requested setting and the register readback.
+
+```bash
+printf '%s\n' 150 | sudo tee /sys/module/mt9m114_id_test/parameters/scene_exposure_lines
+```
+
+In a supervised HP board `815D` trial on Debian kernel `6.1.0-59-amd64`, the parameter accepted 1 and 1,278 lines and rejected 0 and 1,279. The previous setting of 450 lines remained after both rejections. Four subsequent live captures read back 450, 150, 900 and 450 integration lines from the physical sensor. The analog gain code was the same in all four captures, and each stream verified firmware termination and sensor standby. The 900-line capture clipped some highlights in the test scene. The scene lighting and content were uncontrolled, so these captures establish control response without calibrating exposure or color.
 
 - [Upstream sensor chip-ID check](https://github.com/torvalds/linux/blob/v7.2/drivers/media/i2c/mt9m114.c)
 - [Legacy sensor reset sequence](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/atomisp-mt9m114.c)

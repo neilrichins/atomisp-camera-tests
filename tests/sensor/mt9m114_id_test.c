@@ -27,6 +27,8 @@
 #define MT9M114_VIRTUAL_COARSE 0xc83c
 #define MT9M114_VIRTUAL_GAIN 0xc836
 #define MT9M114_CONFIG_FRAME_LINES 0xc812
+#define MT9M114_VGA_FRAME_LINES 1280
+#define MT9M114_DEFAULT_EXPOSURE_LINES 450
 #define MT9M114_SENSOR_FRAME_LINES 0x300a
 #define MT9M114_SENSOR_COARSE 0x3012
 #define MT9M114_SENSOR_GAIN 0x305e
@@ -62,6 +64,33 @@ MODULE_PARM_DESC(scene, "Opt in to the live scene instead of the built-in color 
 static bool scene_manual;
 module_param(scene_manual, bool, 0444);
 MODULE_PARM_DESC(scene_manual, "Set a bounded manual exposure in live-scene mode");
+
+static unsigned short scene_exposure_lines = MT9M114_DEFAULT_EXPOSURE_LINES;
+
+static int mt9m114_set_exposure_lines(const char *value, const struct kernel_param *param)
+{
+	unsigned short *exposure = param->arg;
+	unsigned short lines;
+	int ret;
+
+	ret = kstrtou16(value, 0, &lines);
+	if (ret)
+		return ret;
+	if (!lines)
+		return -EINVAL;
+	if (lines > MT9M114_VGA_FRAME_LINES - 2)
+		return -ERANGE;
+	WRITE_ONCE(*exposure, lines);
+	return 0;
+}
+
+static const struct kernel_param_ops mt9m114_exposure_ops = {
+	.set = mt9m114_set_exposure_lines,
+	.get = param_get_ushort,
+};
+
+module_param_cb(scene_exposure_lines, &mt9m114_exposure_ops, &scene_exposure_lines, 0644);
+MODULE_PARM_DESC(scene_exposure_lines, "Manual exposure for the next stream (default 450 lines)");
 
 static unsigned int stream_observe_ms = 250;
 module_param(stream_observe_ms, uint, 0444);
@@ -213,14 +242,19 @@ static int mt9m114_set_state(struct i2c_client *client, u8 next, u8 expected)
 
 static int mt9m114_scene_exposure(struct i2c_client *client)
 {
-	const u16 coarse = 450;
+	const u16 coarse = READ_ONCE(scene_exposure_lines);
 	const u16 analogue_gain = 64;
 	u16 configured_lines;
 	int ret;
 
 	ret = mt9m114_read(client, MT9M114_CONFIG_FRAME_LINES, 2, &configured_lines);
-	if (ret || configured_lines < coarse + 2)
-		return ret ? ret : -ERANGE;
+	if (ret)
+		return ret;
+	if (configured_lines < coarse + 2) {
+		dev_err(&client->dev, "exposure of %u lines exceeds frame length %u minus two lines\n",
+			coarse, configured_lines);
+		return -ERANGE;
+	}
 	ret = mt9m114_write(client, MT9M114_AE_TRACK_ALGO, 2, 0);
 	if (!ret)
 		ret = mt9m114_write(client, MT9M114_VIRTUAL_COARSE, 2, coarse);
@@ -424,6 +458,8 @@ static int mt9m114_id_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, -EINVAL, "live scene requires the full-size stream test\n");
 	if (scene_manual && !scene)
 		return dev_err_probe(&client->dev, -EINVAL, "manual exposure requires live-scene mode\n");
+	if (!scene_manual && READ_ONCE(scene_exposure_lines) != MT9M114_DEFAULT_EXPOSURE_LINES)
+		return dev_err_probe(&client->dev, -EINVAL, "exposure lines require manual exposure mode\n");
 	if (stream_test && (stream_observe_ms < 250 || stream_observe_ms > 2000))
 		return dev_err_probe(&client->dev, -EINVAL, "stream observation must be between 250 and 2000 ms\n");
 

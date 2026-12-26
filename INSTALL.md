@@ -6,17 +6,17 @@ Before starting, confirm that you can select the stock Debian entry at the physi
 
 ## 1. Obtain the four modules and firmware
 
-### Use the prebuilt test bundle
+### Use the prebuilt release candidate bundle
 
-Download the module archive and `SHA256SUMS` from the [GitHub test release](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/releases/tag/v0.1.0-test.2). In the download directory, verify the archive before extracting it.
+Download the module archive and `SHA256SUMS` from the [GitHub release candidate](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/releases/tag/v0.1.0-rc.1). In the download directory, verify the archive before extracting it.
 
 ```bash
-archive=atomisp-v0.1.0-test.2-6.1.0-59-amd64.tar.gz
+archive=atomisp-v0.1.0-rc.1-6.1.0-59-amd64.tar.gz
 sha256sum --strict --check <(awk -v archive="$archive" '$2 == archive' SHA256SUMS) &&
     tar -xzf "$archive"
 ```
 
-Set `MODULES` to the absolute path of the extracted `atomisp-v0.1.0-test.2-6.1.0-59-amd64` directory. Obtain a trusted copy of `shisp_2400b0_v21.bin` separately and check its release with the [firmware metadata tool](tests/firmware/README.md). Continue to [Prepare a separate boot image](#2-prepare-a-separate-boot-image).
+Set `MODULES` to the absolute path of the extracted `atomisp-v0.1.0-rc.1-6.1.0-59-amd64` directory. Verify the four extracted modules with `(cd "$MODULES" && sha256sum --strict --check MODULES.sha256)`. Obtain a trusted copy of `shisp_2400b0_v21.bin` separately and check its release with the [firmware metadata tool](tests/firmware/README.md). Continue to [Prepare a separate boot image](#2-prepare-a-separate-boot-image).
 
 ### Build from source
 
@@ -30,6 +30,8 @@ repo=$PWD
 driver="$KERNEL_SOURCE/drivers/gpu/drm/i915"
 compiler=${CC:-gcc-13}
 test -r "$KERNEL_HEADERS/Module.symvers"
+path_flags="-ffile-prefix-map=$KERNEL_SOURCE=linux -ffile-prefix-map=$repo=atomisp"
+path_flags+=" -ffile-prefix-map=$(dirname "$KERNEL_HEADERS")=kernel-headers"
 
 for step in ownership power-trial window-trial firmware-state-trial \
     mmu-trial mmu-base-write-trial mmu-scratch-trial firmware-staging-trial \
@@ -41,17 +43,17 @@ done
 
 cp "$repo/tests/ownership"/{power_model.c,power_model.h,byt_pm_backend.c,byt_pm_backend.h,window_probe.c,window_probe.h} "$driver/"
 make -C "$KERNEL_HEADERS" M="$driver" CC="$compiler" \
-    KCFLAGS="-I$driver -I$KERNEL_SOURCE/drivers/gpu/drm" modules
-make -C "$KERNEL_HEADERS" M="$repo/tests/sensor" CC="$compiler" modules
+    KCFLAGS="$path_flags -I$driver -I$KERNEL_SOURCE/drivers/gpu/drm" modules
+make -C "$KERNEL_HEADERS" M="$repo/tests/sensor" CC="$compiler" KCFLAGS="$path_flags" modules
 make -C "$KERNEL_HEADERS" M="$repo/tests/v4l2" CC="$compiler" \
-    KBUILD_EXTRA_SYMBOLS="$driver/Module.symvers $repo/tests/sensor/Module.symvers" modules
+    KCFLAGS="$path_flags" KBUILD_EXTRA_SYMBOLS="$driver/Module.symvers $repo/tests/sensor/Module.symvers" modules
 ```
 
 Copy `i915.ko`, `atomisp_byt_pm_owner.ko`, `mt9m114_id_test.ko`, and `atomisp_vga_v4l2.ko` to a working directory on the tablet. Obtain a trusted copy of `shisp_2400b0_v21.bin` and check its release with the [firmware metadata tool](tests/firmware/README.md).
 
 ## 2. Prepare a separate boot image
 
-On the tablet, set `MODULES` to the absolute path of the directory containing the four built modules and `FIRMWARE` to the checked firmware file. The tablet needs `initramfs-tools-core`, `kmod`, `cpio`, `binutils`, and `v4l-utils`. Run the following in Bash as root with the stock kernel booted. Keep the working-directory path for cleanup after the reboot.
+On the tablet, set `MODULES` to the absolute path of the directory containing the four built modules and `FIRMWARE` to the checked firmware file. The tablet needs `initramfs-tools-core`, `kmod`, `cpio`, and `v4l-utils`. Run the following in Bash as root with the stock kernel booted. Keep the working-directory path for cleanup after the reboot.
 
 ```bash
 set -euo pipefail
@@ -85,7 +87,7 @@ graphics_dir="$module_dir/kernel/drivers/gpu/drm/i915"
 test -f "$root/$graphics_dir/i915.ko"
 mkdir -p "$work/overlay/$graphics_dir"
 for module in i915 atomisp_byt_pm_owner; do
-    strip --strip-debug -o "$work/overlay/$graphics_dir/$module.ko" "$MODULES/$module.ko"
+    install -m 0644 "$MODULES/$module.ko" "$work/overlay/$graphics_dir/$module.ko"
     install -m 0644 "$work/overlay/$graphics_dir/$module.ko" "$root/$graphics_dir/$module.ko"
 done
 depmod -b "$root" "$release"
@@ -177,7 +179,7 @@ test "$(wc -c < bars.ba10)" -eq 614400
 journalctl -k -b --no-pager -g 'firmware termination|sensor standby|unverified'
 ```
 
-Check for successful firmware termination and verified sensor standby. If restoration is unverified, return to the stock boot before doing another camera operation. See the [capture guide](tests/v4l2/README.md) for snapshots, raw streaming, and preview applications. For 1280 × 960 raw capture, use the [source build](#build-from-source) and the [1280 × 960 procedure](tests/v4l2/README.md#capture-at-1280x960).
+Check for successful firmware termination and verified sensor standby. If restoration is unverified, return to the stock boot before doing another camera operation. See the [capture guide](tests/v4l2/README.md) for snapshots, raw streaming, and preview applications and the [1280 × 960 procedure](tests/v4l2/README.md#capture-at-1280x960) for the opt-in full-height mode.
 
 ## 4. Return to stock and remove the test files
 

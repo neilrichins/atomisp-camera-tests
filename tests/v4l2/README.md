@@ -1,6 +1,6 @@
 # AtomISP Video4Linux2 capture trial
 
-This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers snapshots and opt-in supervised streaming at 640 × 480 and 1280 × 720. A [source build also supports 1280 × 960](#capture-at-1280x960) with `full_height=1`. The device starts in 640 × 480 snapshot mode. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. At 640 × 480, each row is 1,280 bytes and each frame is 614,400 bytes.
+This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers snapshots and opt-in supervised streaming at 640 × 480 and 1280 × 720. The [release candidate also supports 1280 × 960](#capture-at-1280x960) with `full_height=1`. The device starts in 640 × 480 snapshot mode. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. At 640 × 480, each row is 1,280 bytes and each frame is 614,400 bytes.
 
 ## Build
 
@@ -137,7 +137,7 @@ For the endurance test, load the video module with `continuous=1 stream_seconds=
 
 ## Capture at 1280x960
 
-Build the modules from the same source revision using the [supervised installation guide](../../INSTALL.md). The prebuilt `v0.1.0-test.2` release predates this mode. With the managed sensor loaded in its default color-bar mode, load the video module with `full_height=1` and set `node` to the diagnostic device. The 4:3 mode reads 968 active sensor rows and delivers 960 output rows. The driver reports a 2,560-byte row stride and a 2,457,600-byte frame in `BA10`.
+Use the `v0.1.0-rc.1` bundle or build the modules from the same source revision using the [supervised installation guide](../../INSTALL.md). With the managed sensor loaded in its default color-bar mode, load the video module with `full_height=1` and set `node` to the diagnostic device. The 4:3 mode reads 968 active sensor rows and delivers 960 output rows. The driver reports a 2,560-byte row stride and a 2,457,600-byte frame in `BA10`.
 
 ```bash
 insmod "$MODULES/atomisp_vga_v4l2.ko" full_height=1
@@ -275,7 +275,7 @@ In the supervised HP test, FFplay opened the loopback as an ordinary user on an 
 
 ### Preview 1280x960 through the loopback
 
-Use the [1280 × 960 source build](#capture-at-1280x960) and load the video module with `full_height=1 continuous=1 stream_seconds=45`. Configure the dedicated loopback as above. The bridge converts every second camera frame and uses a nominal preview rate of 15 frames per second.
+Use the [1280 × 960 capture setup](#capture-at-1280x960) and load the video module with `full_height=1 continuous=1 stream_seconds=45`. Configure the dedicated loopback as above. The bridge converts every second camera frame and uses a nominal preview rate of 15 frames per second.
 
 ```bash
 sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16 540 1280x960

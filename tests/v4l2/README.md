@@ -103,15 +103,17 @@ sudo insmod "$loopback_module" devices=1 exclusive_caps=1 card_label='AtomISP-We
 v4l2-ctl --list-devices
 ```
 
-Set `sensor` to the `AtomISP VGA diagnostic` device and `loopback` to `AtomISP-Webcam`. Start the bridge in one terminal. It converts 640 × 480 BA10 to packed YUYV in userspace and stops after 360 input frames. The camera capture itself requires root. Give the app's user access to the loopback using your distribution's normal video-device permissions.
+Set `sensor` to the `AtomISP VGA diagnostic` device and `loopback` to `AtomISP-Webcam`. Start the bridge in one terminal. It converts 640 × 480 BA10 to packed YUYV in userspace and stops after 360 input frames by default. Pass `720` as the fourth argument to allow more startup time for Cheese. The camera capture itself requires root. Give the app's user access to the loopback using your distribution's normal video-device permissions.
 
 ```bash
-sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16
+sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16 720
 ```
 
-While the bridge runs, open the loopback in FFplay from another terminal. With `exclusive_caps=1`, the loopback advertises capture support after the bridge starts writing. Close FFplay and wait for the bridge to exit before unloading the loopback and camera modules. [v4l2loopback options](https://sources.debian.org/src/v4l2loopback/0.12.7-2/README.md) · [FFplay Video4Linux2 input](https://ffmpeg.org/ffplay-all.html#video4linux2_002c-v4l2)
+While the bridge runs, open the loopback in Cheese or FFplay from another terminal. With `exclusive_caps=1`, the loopback advertises capture support after the bridge starts writing. The imaging-unit stream still has its 20-second limit. Close the app and wait for the bridge to exit before unloading the loopback and camera modules. [v4l2loopback options](https://sources.debian.org/src/v4l2loopback/0.12.7-2/README.md) · [Cheese device selection](https://manpages.debian.org/bookworm/cheese/cheese.1.en.html) · [FFplay Video4Linux2 input](https://ffmpeg.org/ffplay-all.html#video4linux2_002c-v4l2)
 
 ```bash
+cheese --device="$loopback"
+# FFplay can also open the same device.
 ffplay -an -f video4linux2 -input_format yuyv422 -video_size 640x480 "$loopback"
 ```
 
@@ -131,4 +133,6 @@ The supervised streaming trial used a changing live scene at 640 × 480. The fir
 
 The remote preview trial supplied 60 frames at 640 × 480 to FFplay in each mode. FFplay reported zero playback drops for the color bars and one for the live scene. The window showed the four expected sensor bars and visible motion in the live scene. The live image had a green cast with the uncalibrated color conversion. Raw transport stalled over the test connection, and the Motion JPEG pipeline completed both runs. The kernel confirmed firmware termination and sensor standby after both streams.
 
-A separate local webcam test used Debian's `v4l2loopback` 0.12.7 module. On the HP itself, FFplay opened `/dev/video1` as an ordinary user and displayed the color bars and a moving live scene at 640 × 480 in `YUYV`. FFmpeg independently read 25 frames from the device in each mode. All 25 color-bar checksums matched, and all 25 live-scene checksums differed. Firmware termination and sensor standby were verified after both captures. Cheese reported `No device found` in the headless test session with both settings of `exclusive_caps`. Cheese and browser compatibility remain open.
+A separate local webcam test used Debian's `v4l2loopback` 0.12.7 module. On the HP itself, FFplay opened `/dev/video1` as an ordinary user and displayed the color bars and a moving live scene at 640 × 480 in `YUYV`. FFmpeg independently read 25 frames from the device in each mode. All 25 color-bar checksums matched, and all 25 live-scene checksums differed. Firmware termination and sensor standby were verified after both captures.
+
+A short synthetic feed reproduced Cheese 43.0's `No device found` message. With an active synthetic producer, its camera pipeline started about seven seconds after launch. A subsequent hardware trial raised the bridge's input frame limit from 360 to 720. Cheese opened the loopback as an ordinary user and displayed the expected 640 × 480 color bars and moving live scene in separate runs. The imaging-unit runs lasted 10.59 and 16.92 seconds, with firmware termination and sensor standby verified after both. Browser compatibility remains unverified.

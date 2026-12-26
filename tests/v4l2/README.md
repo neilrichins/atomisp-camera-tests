@@ -169,6 +169,18 @@ The tablet then streamed a live scene at 1280 × 960, switched to 1280 × 720 fo
 
 The one-minute run averaged 29.6 frames per second between the first and last frame, with 12.0% aggregate processor utilization during the capture command. Firmware termination, memory mapping restoration, and sensor standby were verified after every capture. See [Preview 1280 × 960 through the loopback](#preview-1280x960-through-the-loopback) for the application-facing capture path.
 
+## Suspend and resume device callbacks
+
+The `v0.1.0-rc.1` bundle completed 13 self-resuming Linux device suspend tests on HP board `815D` with Debian kernel `6.1.0-59-amd64`. The kernel's `pm_test=devices` setting exercises process freezing and the device suspend and resume callbacks in suspend-to-idle (`s2idle`), then returns before entering the low-power idle state.
+
+| Operating mode | Result after the device test |
+| --- | --- |
+| Idle snapshot device at 640 × 480, 1280 × 720, and 1280 × 960 | All three resolutions produced the same reference color-bar frames before and after the test. |
+| Active raw color-bar and live streams at all three resolutions | All six streams delivered complete frames again through the same open device. The longest delivery gap was 6.95–7.47 seconds across the six runs, with skipped sequence numbers while userspace was frozen. |
+| Active FFplay loopback preview at 640 × 480 and 1280 × 720, and at both nominal rates at 1280 × 960 | All four previews continued on the same open device and displayed distinct frames after resume. |
+
+Firmware termination, memory mapping restoration, and sensor standby were verified after the captures. The HP returned to its stock boot afterward. Full low-power suspend and hardware wake remain unverified. The tested system exposed only `s2idle` and its real-time clock rejected wake alarms.
+
 ## Live color preview with FFplay
 
 Use the supervised streaming setup above. Choose the sensor's built-in color bars to check color conversion or its managed live-scene mode to view the camera. Set `node` to the diagnostic device and run the pipeline from this directory in a Bash shell with access to a graphical display. Capture requires root privileges. FFmpeg and FFplay can run as your desktop user.

@@ -50,6 +50,7 @@
 #define BYT_DMA_COMMAND_IDLE 0x00000001
 #define BYT_MMU_VALID_ENTRY BIT(31)
 #define BYT_MMU_INVALID_ENTRY 0x7fffffffU
+#define BYT_MMU_ENTRIES (SZ_4K / sizeof(u32))
 #define BYT_SCRATCH_MARKER 0x41544f4dU
 /* Software state in the validated shisp_2400b0_v21.bin release. */
 #define BYT_SCP_FW_STATE_OFFSET (BYT_SCP_DMEM_BASE + 0x62ac)
@@ -104,7 +105,6 @@
 #define BYT_FW_OUTPUT_FRAME_PAGES 3
 #define BYT_FW_OUTPUT_PAGES (1 + BYT_FW_OUTPUT_FRAME_PAGES)
 #define BYT_FW_OUTPUT_MARKER 0xa5
-#define BYT_FW_COPY_INPUT_ADDRESS (BYT_FW_OUTPUT_FRAME_ADDRESS + BYT_FW_OUTPUT_FRAME_PAGES * SZ_4K)
 #define BYT_FW_COPY_INPUT_COUNT 2
 #define BYT_FW_COPY_INPUT_PAGES (BYT_FW_COPY_INPUT_COUNT * BYT_FW_MIPI_BUFFER_PAGES)
 #define BYT_FW_COPY_INPUT_EVENT 0x05010200U
@@ -122,16 +122,9 @@
 #define BYT_FW_COPY_FRAME_WIDTH 48
 #define BYT_FW_COPY_FRAME_HEIGHT 48
 #define BYT_FW_COPY_FRAME_STRIDE 256
-#define BYT_FW_VGA_WIDTH ATOMISP_VGA_WIDTH
-#define BYT_FW_VGA_HEIGHT ATOMISP_VGA_HEIGHT
-#define BYT_FW_VGA_STRIDE ATOMISP_VGA_STRIDE
-#define BYT_FW_VGA_FRAME_PAGES DIV_ROUND_UP(BYT_FW_VGA_HEIGHT * BYT_FW_VGA_STRIDE, SZ_4K)
 /* Native packet layout needs 98 pages at this resolution. Leave room for extra packets. */
 #define BYT_FW_VGA_INPUT_BUFFER_PAGES 128
-#define BYT_FW_VGA_INPUT_ADDRESS (BYT_FW_OUTPUT_FRAME_ADDRESS + BYT_FW_VGA_FRAME_PAGES * SZ_4K)
-#define BYT_FW_SECOND_DESCRIPTOR_ADDRESS \
-	(BYT_FW_VGA_INPUT_ADDRESS + BYT_FW_COPY_INPUT_COUNT * BYT_FW_VGA_INPUT_BUFFER_PAGES * SZ_4K)
-#define BYT_FW_SECOND_FRAME_ADDRESS (BYT_FW_SECOND_DESCRIPTOR_ADDRESS + SZ_4K)
+#define BYT_FW_HD_INPUT_BUFFER_PAGES 384
 #define BYT_FW_VGA_PREVIEW_WIDTH 64
 #define BYT_FW_VGA_PREVIEW_HEIGHT 48
 #define BYT_FW_HOST_COMMAND_READY 1
@@ -555,6 +548,37 @@ static const struct atomisp_window_ops byt_mmu_base_ops = {
 	.read_status = byt_read_mmu_bases,
 };
 
+struct byt_fw_copy_layout {
+	unsigned int width;
+	unsigned int height;
+	unsigned int stride;
+	unsigned int frame_pages;
+	unsigned int input_pages;
+	u32 input;
+	u32 second_descriptor;
+};
+
+static struct byt_fw_copy_layout byt_copy_layout(bool vga, bool hd)
+{
+	struct byt_fw_copy_layout layout = {
+		.width = vga ? ATOMISP_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH,
+		.height = vga ? ATOMISP_VGA_HEIGHT : BYT_FW_COPY_FRAME_HEIGHT,
+		.stride = vga ? ATOMISP_VGA_STRIDE : BYT_FW_COPY_FRAME_STRIDE,
+		.input_pages = vga ? BYT_FW_VGA_INPUT_BUFFER_PAGES : BYT_FW_MIPI_BUFFER_PAGES,
+	};
+
+	if (hd) {
+		layout.width = ATOMISP_HD_WIDTH;
+		layout.height = ATOMISP_HD_HEIGHT;
+		layout.stride = ATOMISP_HD_STRIDE;
+		layout.input_pages = BYT_FW_HD_INPUT_BUFFER_PAGES;
+	}
+	layout.frame_pages = DIV_ROUND_UP(layout.height * layout.stride, SZ_4K);
+	layout.input = BYT_FW_OUTPUT_FRAME_ADDRESS + layout.frame_pages * SZ_4K;
+	layout.second_descriptor = layout.input + BYT_FW_COPY_INPUT_COUNT * layout.input_pages * SZ_4K;
+	return layout;
+}
+
 struct byt_mmu_trial {
 	struct atomisp_byt_pm *pm;
 	struct page *page;
@@ -569,6 +593,7 @@ struct byt_mmu_trial {
 	bool copy_pair;
 	bool copy_burst;
 	bool copy_scene;
+	struct byt_fw_copy_layout layout;
 	const struct atomisp_vga_capture *capture;
 	bool sensor_started;
 	bool capture_stopped;
@@ -731,8 +756,9 @@ static void byt_fw_trace_copy(struct byt_mmu_trial *trial, void __iomem *dmem, c
 }
 
 static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, bool returned,
-			       bool vga, unsigned int frame_number, bool scene, bool quiet);
-static void byt_fw_copy_scene(u8 *target, struct page **pages);
+			       const struct byt_fw_copy_layout *layout, unsigned int frame_number,
+			       bool scene, bool quiet);
+static void byt_fw_copy_scene(u8 *target, struct page **pages, const struct byt_fw_copy_layout *layout);
 
 static void byt_fw_prepare_frame(struct page **frame, unsigned int page_count)
 {
@@ -747,7 +773,8 @@ static void byt_fw_prepare_frame(struct page **frame, unsigned int page_count)
 static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem,
 				 struct byt_handoff_state *handoff)
 {
-	const u32 descriptors[] = { BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS, BYT_FW_SECOND_DESCRIPTOR_ADDRESS };
+	const struct byt_fw_copy_layout *layout = &trial->layout;
+	const u32 descriptors[] = { BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS, layout->second_descriptor };
 	struct atomisp_byt_pm *pm = trial->pm;
 	struct byt_fw_ring_state *events = &handoff->events;
 	const bool streaming = trial->capture && trial->capture->should_stop;
@@ -767,7 +794,7 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 	/* Allow the sensor module's ACPI power transitions while the ISP owns the window. */
 	iosf_mbi_punit_release();
 	if (trial->capture) {
-		ret = trial->capture->start_sensor();
+		ret = trial->capture->start_sensor(trial->capture->hd);
 		if (ret)
 			goto stop_waiting;
 		trial->sensor_started = true;
@@ -849,9 +876,9 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 					struct page **returned = trial->burst_frames[slot];
 
 					/* Only the other buffer can be owned by the firmware now. */
-					for (unsigned int index = 0; index < BYT_FW_VGA_FRAME_PAGES; index++)
+					for (unsigned int index = 0; index < layout->frame_pages; index++)
 						clflush_cache_range(page_address(returned[index]), PAGE_SIZE);
-					ret = byt_fw_report_frame(pm, returned, true, true, completed + 1,
+					ret = byt_fw_report_frame(pm, returned, true, layout, completed + 1,
 								  trial->copy_scene, streaming);
 					if (ret)
 						break;
@@ -861,7 +888,7 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 
 						capture->get_frame(capture->context, &frame);
 						if (frame.pixels) {
-							byt_fw_copy_scene(frame.pixels, returned);
+							byt_fw_copy_scene(frame.pixels, returned, layout);
 							capture->frame_ready(capture->context, frame.cookie,
 									     completed, last_done);
 						}
@@ -869,10 +896,10 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 					}
 					if (streaming || completed + ARRAY_SIZE(descriptors) < target) {
 						void *buffer = trial->burst_descriptors[slot];
-						u32 address = slot ? BYT_FW_SECOND_FRAME_ADDRESS :
+						u32 address = slot ? layout->second_descriptor + SZ_4K :
 								     BYT_FW_OUTPUT_FRAME_ADDRESS;
 
-						byt_fw_prepare_frame(returned, BYT_FW_VGA_FRAME_PAGES);
+						byt_fw_prepare_frame(returned, layout->frame_pages);
 						memset(buffer, 0, PAGE_SIZE);
 						put_unaligned_le32(address, buffer);
 						clflush_cache_range(buffer, PAGE_SIZE);
@@ -951,8 +978,8 @@ static int byt_test_buffer_handoff(struct byt_mmu_trial *trial, void __iomem *dm
 {
 	struct atomisp_byt_pm *pm = trial->pm;
 	const bool output_queue = trial->output_queue;
-	u32 input = trial->copy_vga ? BYT_FW_VGA_INPUT_ADDRESS : BYT_FW_COPY_INPUT_ADDRESS;
-	u32 input_pages = trial->copy_vga ? BYT_FW_VGA_INPUT_BUFFER_PAGES : BYT_FW_MIPI_BUFFER_PAGES;
+	u32 input = trial->layout.input;
+	u32 input_pages = trial->layout.input_pages;
 	const u32 values[] = {
 		BYT_FW_HOST_COMMAND_READY, 0, 0, 0,
 		trial->copy_idle ? input :
@@ -1137,7 +1164,8 @@ static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
 			if (trial->capture && ret == -ETIMEDOUT &&
 			    (trial->capture_stopped ||
 			     (!trial->capture->should_stop &&
-			      trial->burst_completed == BYT_FW_COPY_BURST_FRAMES)) && !terminate_ret)
+			      trial->burst_completed == (trial->copy_burst ? BYT_FW_COPY_BURST_FRAMES : 1))) &&
+			    !terminate_ret)
 				ret = 0;
 			else if (!ret)
 				ret = terminate_ret;
@@ -1766,27 +1794,36 @@ int atomisp_byt_pm_observe_csi(struct atomisp_byt_pm *pm, unsigned int port,
 	return byt_probe_window(pm, &byt_csi_frame_ops, &trial);
 }
 
-static int byt_verify_fw_mapping(struct page **pages, const u8 *payload, unsigned int data_pages)
+static int byt_verify_fw_mapping(struct page **pages, const u8 *payload,
+				 unsigned int data_pages, unsigned int leaves)
 {
 	const u32 *root = page_address(pages[0]);
-	const u32 *leaf = page_address(pages[1]);
+	struct page **data = &pages[1 + leaves];
 	unsigned int index;
 
-	if (root[0] != (BYT_MMU_VALID_ENTRY | page_to_pfn(pages[1])))
-		return -EIO;
-	for (index = 1; index < PAGE_SIZE / sizeof(*root); index++)
-		if (root[index] != BYT_MMU_INVALID_ENTRY)
-			return -EIO;
-	for (index = 0; index < PAGE_SIZE / sizeof(*leaf); index++) {
+	for (index = 0; index < BYT_MMU_ENTRIES; index++) {
 		u32 expected = BYT_MMU_INVALID_ENTRY;
 
-		if (index && index <= data_pages)
+		if (index < leaves)
 			expected = BYT_MMU_VALID_ENTRY | page_to_pfn(pages[index + 1]);
-		if (leaf[index] != expected)
+		if (root[index] != expected)
 			return -EIO;
 	}
+	for (index = 0; index < leaves; index++) {
+		const u32 *leaf = page_address(pages[index + 1]);
+
+		for (unsigned int entry = 0; entry < BYT_MMU_ENTRIES; entry++) {
+			unsigned int virtual_page = index * BYT_MMU_ENTRIES + entry;
+			u32 expected = BYT_MMU_INVALID_ENTRY;
+
+			if (virtual_page && virtual_page <= data_pages)
+				expected = BYT_MMU_VALID_ENTRY | page_to_pfn(data[virtual_page - 1]);
+			if (leaf[entry] != expected)
+				return -EIO;
+		}
+	}
 	for (index = 0; index < BYT_FW_PAGES; index++) {
-		const u8 *contents = page_address(pages[index + 2]);
+		const u8 *contents = page_address(data[index]);
 		size_t offset = index * PAGE_SIZE;
 		size_t length = min_t(size_t, PAGE_SIZE, BYT_FW_PAYLOAD_SIZE - offset);
 
@@ -1795,20 +1832,20 @@ static int byt_verify_fw_mapping(struct page **pages, const u8 *payload, unsigne
 			return -EIO;
 	}
 	for (index = BYT_FW_PAGES; index < data_pages; index++)
-		if (memchr_inv(page_address(pages[index + 2]), 0, PAGE_SIZE))
+		if (memchr_inv(page_address(data[index]), 0, PAGE_SIZE))
 			return -EIO;
 	return 0;
 }
 
-static void byt_fw_prepare_copy_idle(u8 *group, bool vga)
+static void byt_fw_prepare_copy_idle(u8 *group, const struct byt_fw_copy_layout *layout)
 {
 	/* Linux 6.1 sh_css_sp_group, sh_css_sp_pipeline and sh_css_sp_stage. */
 	u8 *pipe = group + BYT_FW_COPY_PIPE_OFFSET;
 	u8 *stage = group + BYT_FW_COPY_STAGE_OFFSET;
 	/* Native single-pixel formatter for GRBG RAW10 on port 1. */
 	u8 *formatter = group + 112;
-	unsigned int width = vga ? BYT_FW_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH;
-	unsigned int height = vga ? BYT_FW_VGA_HEIGHT : BYT_FW_COPY_FRAME_HEIGHT;
+	unsigned int width = layout->width;
+	unsigned int height = layout->height;
 	unsigned int padded_width = ALIGN(width, 128);
 	unsigned int vectors_per_line = DIV_ROUND_UP(width, 64);
 	const u32 formatter_words[] = {
@@ -1868,14 +1905,15 @@ static u16 byt_fw_frame_sample(struct page **frame, unsigned int stride, unsigne
 }
 
 static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, bool returned,
-			       bool vga, unsigned int frame_number, bool scene, bool quiet)
+			       const struct byt_fw_copy_layout *layout, unsigned int frame_number,
+			       bool scene, bool quiet)
 {
 	unsigned int unchanged = 0, out_of_range = 0, complete_rows = 0;
-	unsigned int width = vga ? BYT_FW_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH;
-	unsigned int height = vga ? BYT_FW_VGA_HEIGHT : BYT_FW_COPY_FRAME_HEIGHT;
-	unsigned int stride = vga ? BYT_FW_VGA_STRIDE : BYT_FW_COPY_FRAME_STRIDE;
-	unsigned int preview_width = vga ? BYT_FW_VGA_PREVIEW_WIDTH : width;
-	unsigned int preview_height = vga ? BYT_FW_VGA_PREVIEW_HEIGHT : height;
+	unsigned int width = layout->width;
+	unsigned int height = layout->height;
+	unsigned int stride = layout->stride;
+	unsigned int preview_width = min_t(unsigned int, BYT_FW_VGA_PREVIEW_WIDTH, width);
+	unsigned int preview_height = min_t(unsigned int, BYT_FW_VGA_PREVIEW_HEIGHT, height);
 	u16 minimum = U16_MAX, maximum = 0;
 	u8 samples[BYT_FW_VGA_PREVIEW_WIDTH * sizeof(u16)];
 	char hex[sizeof(samples) * 2 + 1];
@@ -1921,19 +1959,24 @@ static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, b
 	return returned && complete_rows == height && (scene || minimum != maximum) ? 0 : -ENODATA;
 }
 
-static void byt_fw_copy_scene(u8 *target, struct page **pages)
+static void byt_fw_copy_scene(u8 *target, struct page **pages, const struct byt_fw_copy_layout *layout)
 {
-	for (unsigned int index = 0; index < BYT_FW_VGA_FRAME_PAGES; index++) {
+	size_t remaining = layout->height * layout->stride;
+
+	for (unsigned int index = 0; index < layout->frame_pages; index++) {
 		void *page = page_address(pages[index]);
+		size_t bytes = min_t(size_t, remaining, PAGE_SIZE);
 
 		clflush_cache_range(page, PAGE_SIZE);
-		memcpy(target + index * PAGE_SIZE, page, PAGE_SIZE);
+		memcpy(target + index * PAGE_SIZE, page, bytes);
+		remaining -= bytes;
 	}
 }
 
-static int byt_fw_export_scene(struct atomisp_byt_pm *pm, struct page **pages)
+static int byt_fw_export_scene(struct atomisp_byt_pm *pm, struct page **pages,
+			       const struct byt_fw_copy_layout *layout)
 {
-	const size_t size = BYT_FW_VGA_HEIGHT * BYT_FW_VGA_STRIDE;
+	const size_t size = layout->height * layout->stride;
 	struct dentry *file;
 	u8 *frame;
 	int ret = 0;
@@ -1948,7 +1991,7 @@ static int byt_fw_export_scene(struct atomisp_byt_pm *pm, struct page **pages)
 		ret = -ENOMEM;
 		goto unlock;
 	}
-	byt_fw_copy_scene(frame, pages);
+	byt_fw_copy_scene(frame, pages, layout);
 	scene_frame.data = frame;
 	scene_frame.size = size;
 	file = debugfs_create_blob("atomisp_scene_raw", 0400, NULL, &scene_frame);
@@ -1990,24 +2033,29 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		.copy_burst = copy_burst,
 		.copy_scene = copy_scene,
 		.capture = capture,
+		.layout = byt_copy_layout(copy_vga, capture && capture->hd),
 	};
-	struct page **pages;
-	const unsigned int descriptor_page = BYT_FW_PAGES + 3;
-	const unsigned int frame_pages = copy_vga ? BYT_FW_VGA_FRAME_PAGES : BYT_FW_OUTPUT_FRAME_PAGES;
+	const struct byt_fw_copy_layout *layout = &trial.layout;
+	struct page **pages, **data;
+	const unsigned int descriptor_page = BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS / SZ_4K - 1;
+	const unsigned int frame_pages = layout->frame_pages;
 	const unsigned int frame_end = descriptor_page + 1 + frame_pages;
-	const unsigned int second_descriptor_page = BYT_FW_SECOND_DESCRIPTOR_ADDRESS / SZ_4K + 1;
-	unsigned int count = data_pages ? 2 + data_pages : 1;
+	const unsigned int second_descriptor_page = layout->second_descriptor / SZ_4K - 1;
+	unsigned int leaves, count;
 	unsigned int allocated;
 	int ret;
 
 	if (PAGE_SIZE != SZ_4K)
 		return -EOPNOTSUPP;
-	if (data_pages >= PAGE_SIZE / sizeof(u32))
+	if (data_pages >= BYT_MMU_ENTRIES * BYT_MMU_ENTRIES)
 		return -EINVAL;
+	leaves = data_pages ? DIV_ROUND_UP(data_pages + 1, BYT_MMU_ENTRIES) : 0;
+	count = 1 + leaves + data_pages;
 	pages = kcalloc(count, sizeof(*pages), GFP_KERNEL);
 	if (!pages)
 		return -ENOMEM;
 
+	data = &pages[1 + leaves];
 	for (allocated = 0; allocated < count; allocated++) {
 		pages[allocated] = alloc_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
 		if (!pages[allocated]) {
@@ -2018,57 +2066,64 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 	trial.page = pages[0];
 	if (data_pages) {
 		u32 *root = page_address(pages[0]);
-		u32 *leaf = page_address(pages[1]);
 		unsigned int index;
 
 		/* Reserve virtual page zero and start the payload at ISP address 0x1000. */
-		memset32(root, BYT_MMU_INVALID_ENTRY, PAGE_SIZE / sizeof(*root));
-		memset32(leaf, BYT_MMU_INVALID_ENTRY, PAGE_SIZE / sizeof(*leaf));
-		root[0] = BYT_MMU_VALID_ENTRY | page_to_pfn(pages[1]);
-		for (index = 0; index < data_pages; index++)
-			leaf[index + 1] = BYT_MMU_VALID_ENTRY | page_to_pfn(pages[index + 2]);
+		memset32(root, BYT_MMU_INVALID_ENTRY, BYT_MMU_ENTRIES);
+		for (index = 0; index < leaves; index++) {
+			u32 *leaf = page_address(pages[index + 1]);
+
+			memset32(leaf, BYT_MMU_INVALID_ENTRY, BYT_MMU_ENTRIES);
+			root[index] = BYT_MMU_VALID_ENTRY | page_to_pfn(pages[index + 1]);
+		}
+		for (index = 0; index < data_pages; index++) {
+			unsigned int virtual_page = index + 1;
+			u32 *leaf = page_address(pages[1 + virtual_page / BYT_MMU_ENTRIES]);
+
+			leaf[virtual_page % BYT_MMU_ENTRIES] = BYT_MMU_VALID_ENTRY | page_to_pfn(data[index]);
+		}
 		if (payload) {
 			for (index = 0; index < BYT_FW_PAGES; index++) {
 				size_t offset = index * PAGE_SIZE;
 				size_t length = min_t(size_t, PAGE_SIZE, BYT_FW_PAYLOAD_SIZE - offset);
 
-				memcpy(page_address(pages[index + 2]), payload + offset, length);
+				memcpy(page_address(data[index]), payload + offset, length);
 			}
 		} else {
-			*(u32 *)page_address(pages[2]) = BYT_SCRATCH_MARKER;
+			*(u32 *)page_address(data[0]) = BYT_SCRATCH_MARKER;
 		}
 	}
 	for (unsigned int index = 0; index < count; index++)
 		clflush_cache_range(page_address(pages[index]), PAGE_SIZE);
 	if (payload) {
-		ret = byt_verify_fw_mapping(pages, payload, data_pages);
+		ret = byt_verify_fw_mapping(pages, payload, data_pages, leaves);
 		if (ret)
 			goto free_pages;
 	}
 	if (trial.output_queue) {
-		void *descriptor = page_address(pages[descriptor_page]);
+		void *descriptor = page_address(data[descriptor_page]);
 
 		/* sh_css_hmm_buffer: the first word is payload.frame.frame_data. */
 		put_unaligned_le32(BYT_FW_OUTPUT_FRAME_ADDRESS, descriptor);
 		clflush_cache_range(descriptor, PAGE_SIZE);
-		byt_fw_prepare_frame(&pages[descriptor_page + 1], frame_pages);
+		byt_fw_prepare_frame(&data[descriptor_page + 1], frame_pages);
 		trial.burst_descriptors[0] = descriptor;
-		trial.burst_frames[0] = &pages[descriptor_page + 1];
+		trial.burst_frames[0] = &data[descriptor_page + 1];
 	}
 	if (trial.copy_idle) {
-		void *group = page_address(pages[descriptor_page - 1]);
+		void *group = page_address(data[descriptor_page - 1]);
 
-		byt_fw_prepare_copy_idle(group, copy_vga);
+		byt_fw_prepare_copy_idle(group, layout);
 		clflush_cache_range(group, PAGE_SIZE);
 	}
 	if (copy_pair) {
-		void *descriptor = page_address(pages[second_descriptor_page]);
+		void *descriptor = page_address(data[second_descriptor_page]);
 
-		put_unaligned_le32(BYT_FW_SECOND_FRAME_ADDRESS, descriptor);
+		put_unaligned_le32(layout->second_descriptor + SZ_4K, descriptor);
 		clflush_cache_range(descriptor, PAGE_SIZE);
-		byt_fw_prepare_frame(&pages[second_descriptor_page + 1], frame_pages);
+		byt_fw_prepare_frame(&data[second_descriptor_page + 1], frame_pages);
 		trial.burst_descriptors[1] = descriptor;
-		trial.burst_frames[1] = &pages[second_descriptor_page + 1];
+		trial.burst_frames[1] = &data[second_descriptor_page + 1];
 	}
 	if (capture) {
 		ret = byt_probe_window_locked(pm, &byt_mmu_trial_ops, &trial);
@@ -2085,14 +2140,15 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		kfree(pages);
 		return ret;
 	}
-	if (capture && !capture->should_stop) {
+	if (capture && !capture->should_stop && copy_burst) {
 		if (!ret && trial.burst_completed == BYT_FW_COPY_BURST_FRAMES)
 			byt_fw_copy_scene(capture->pixels,
-					  trial.burst_frames[(trial.burst_completed - 1) % 2]);
+					  trial.burst_frames[(trial.burst_completed - 1) % 2], layout);
 		else if (!ret)
 			ret = -ENODATA;
 	} else if (!capture && copy_scene && trial.burst_completed == BYT_FW_COPY_BURST_FRAMES) {
-		int export = byt_fw_export_scene(pm, trial.burst_frames[(trial.burst_completed - 1) % 2]);
+		int export = byt_fw_export_scene(pm, trial.burst_frames[(trial.burst_completed - 1) % 2],
+						 layout);
 
 		if (!ret)
 			ret = export;
@@ -2101,14 +2157,14 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		bool intact = true;
 
 		for (unsigned int index = descriptor_page + 1; index < frame_end; index++) {
-			void *frame = page_address(pages[index]);
+			void *frame = page_address(data[index]);
 
 			clflush_cache_range(frame, PAGE_SIZE);
 			intact &= !memchr_inv(frame, BYT_FW_OUTPUT_MARKER, PAGE_SIZE);
 		}
 		if (trial.frame_returned || (trial.copy_frame && !intact)) {
-			int frame_result = byt_fw_report_frame(pm, &pages[descriptor_page + 1],
-							      trial.frame_returned, copy_vga, 1, false, false);
+			int frame_result = byt_fw_report_frame(pm, &data[descriptor_page + 1],
+							      trial.frame_returned, layout, 1, false, false);
 
 			if (!ret)
 				ret = frame_result;
@@ -2123,12 +2179,18 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 	if (copy_pair && !copy_burst) {
 		int frame_result;
 
-		for (unsigned int index = second_descriptor_page + 1; index < count; index++)
-			clflush_cache_range(page_address(pages[index]), PAGE_SIZE);
-		frame_result = byt_fw_report_frame(pm, &pages[second_descriptor_page + 1],
-						  trial.second_frame_returned, true, 2, false, false);
+		for (unsigned int index = second_descriptor_page + 1; index < data_pages; index++)
+			clflush_cache_range(page_address(data[index]), PAGE_SIZE);
+		frame_result = byt_fw_report_frame(pm, &data[second_descriptor_page + 1],
+						  trial.second_frame_returned, layout, 2, false, false);
 		if (!ret)
 			ret = frame_result;
+	}
+	if (!ret && capture && capture->hd) {
+		if (!trial.frame_returned || trial.burst_completed != 1)
+			ret = -ENODATA;
+		else
+			byt_fw_copy_scene(capture->pixels, trial.burst_frames[0], layout);
 	}
 free_pages:
 	while (allocated)
@@ -2158,6 +2220,7 @@ static int byt_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
 	};
 	const u8 *data;
 	unsigned int data_pages = BYT_FW_PAGES;
+	const struct byt_fw_copy_layout layout = byt_copy_layout(true, capture && capture->hd);
 	int ret;
 
 	if (operation != ATOMISP_FW_STAGE)
@@ -2170,11 +2233,11 @@ static int byt_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
 		data_pages += BYT_FW_OUTPUT_PAGES + BYT_FW_COPY_INPUT_PAGES;
 	if (operation == ATOMISP_FW_COPY_VGA || operation == ATOMISP_FW_COPY_VGA_PAIR ||
 	    operation == ATOMISP_FW_COPY_VGA_BURST || operation == ATOMISP_FW_COPY_VGA_SCENE)
-		data_pages += 1 + BYT_FW_VGA_FRAME_PAGES +
-			      BYT_FW_COPY_INPUT_COUNT * BYT_FW_VGA_INPUT_BUFFER_PAGES;
+		data_pages += 1 + layout.frame_pages +
+			      BYT_FW_COPY_INPUT_COUNT * layout.input_pages;
 	if (operation == ATOMISP_FW_COPY_VGA_PAIR || operation == ATOMISP_FW_COPY_VGA_BURST ||
 	    operation == ATOMISP_FW_COPY_VGA_SCENE)
-		data_pages += 1 + BYT_FW_VGA_FRAME_PAGES;
+		data_pages += 1 + layout.frame_pages;
 
 	ret = request_firmware_direct(&firmware, BYT_FW_NAME, device);
 	if (ret)
@@ -2226,7 +2289,7 @@ int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture)
 	if (!capture || !capture->start_sensor || !capture->stop_sensor)
 		return -EINVAL;
 	if (capture->should_stop) {
-		if (!capture->get_frame || !capture->frame_ready ||
+		if (capture->hd || !capture->get_frame || !capture->frame_ready ||
 		    !capture->stream_seconds || capture->stream_seconds > ATOMISP_VGA_MAX_STREAM_SECONDS)
 			return -EINVAL;
 	} else if (!capture->pixels) {
@@ -2249,7 +2312,8 @@ int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture)
 	}
 	if (ret)
 		goto unlock;
-	ret = byt_trial_firmware(pm, &pm->graphics->dev, ATOMISP_FW_COPY_VGA_SCENE, capture);
+	ret = byt_trial_firmware(pm, &pm->graphics->dev,
+				 capture->hd ? ATOMISP_FW_COPY_VGA : ATOMISP_FW_COPY_VGA_SCENE, capture);
 	if (pm->model.state == ATOMISP_ACTIVE) {
 		int suspend_ret = transition_locked(pm, BYT_ISP_POWER_ON, atomisp_suspend);
 

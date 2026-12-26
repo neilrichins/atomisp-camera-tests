@@ -25,6 +25,7 @@ struct atomisp_vga_video {
 	spinlock_t buffers_lock;
 	struct list_head pending;
 	struct work_struct capture_work;
+	bool hd;
 	bool stopping;
 };
 
@@ -68,15 +69,15 @@ static int vga_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *form
 	return 0;
 }
 
-static int vga_fmt(struct file *file, void *priv, struct v4l2_format *format)
+static int vga_format(struct v4l2_format *format, bool hd)
 {
 	format->fmt.pix = (struct v4l2_pix_format) {
-		.width = ATOMISP_VGA_WIDTH,
-		.height = ATOMISP_VGA_HEIGHT,
+		.width = hd ? ATOMISP_HD_WIDTH : ATOMISP_VGA_WIDTH,
+		.height = hd ? ATOMISP_HD_HEIGHT : ATOMISP_VGA_HEIGHT,
 		.pixelformat = V4L2_PIX_FMT_SGRBG10,
 		.field = V4L2_FIELD_NONE,
-		.bytesperline = ATOMISP_VGA_STRIDE,
-		.sizeimage = ATOMISP_VGA_BYTES,
+		.bytesperline = hd ? ATOMISP_HD_STRIDE : ATOMISP_VGA_STRIDE,
+		.sizeimage = hd ? ATOMISP_HD_BYTES : ATOMISP_VGA_BYTES,
 		.colorspace = V4L2_COLORSPACE_RAW,
 		.quantization = V4L2_QUANTIZATION_FULL_RANGE,
 		.xfer_func = V4L2_XFER_FUNC_NONE,
@@ -84,28 +85,44 @@ static int vga_fmt(struct file *file, void *priv, struct v4l2_format *format)
 	return 0;
 }
 
+static int vga_get_fmt(struct file *file, void *priv, struct v4l2_format *format)
+{
+	return vga_format(format, vga.hd);
+}
+
+static int vga_try_fmt(struct file *file, void *priv, struct v4l2_format *format)
+{
+	bool hd = !continuous && format->fmt.pix.width == ATOMISP_HD_WIDTH &&
+		  format->fmt.pix.height == ATOMISP_HD_HEIGHT;
+
+	return vga_format(format, hd);
+}
+
 static int vga_set_fmt(struct file *file, void *priv, struct v4l2_format *format)
 {
 	if (vb2_is_busy(&vga.queue))
 		return -EBUSY;
-	return vga_fmt(file, priv, format);
+	vga_try_fmt(file, priv, format);
+	vga.hd = format->fmt.pix.width == ATOMISP_HD_WIDTH;
+	return 0;
 }
 
 static int vga_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *size)
 {
-	if (size->index || size->pixel_format != V4L2_PIX_FMT_SGRBG10)
+	if (size->index > 1 || (size->index && continuous) ||
+	    size->pixel_format != V4L2_PIX_FMT_SGRBG10)
 		return -EINVAL;
 	size->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-	size->discrete.width = ATOMISP_VGA_WIDTH;
-	size->discrete.height = ATOMISP_VGA_HEIGHT;
+	size->discrete.width = size->index ? ATOMISP_HD_WIDTH : ATOMISP_VGA_WIDTH;
+	size->discrete.height = size->index ? ATOMISP_HD_HEIGHT : ATOMISP_VGA_HEIGHT;
 	return 0;
 }
 
 static const struct v4l2_ioctl_ops vga_ioctl_ops = {
 	.vidioc_querycap = vga_querycap,
 	.vidioc_enum_fmt_vid_cap = vga_enum_fmt,
-	.vidioc_g_fmt_vid_cap = vga_fmt,
-	.vidioc_try_fmt_vid_cap = vga_fmt,
+	.vidioc_g_fmt_vid_cap = vga_get_fmt,
+	.vidioc_try_fmt_vid_cap = vga_try_fmt,
 	.vidioc_s_fmt_vid_cap = vga_set_fmt,
 	.vidioc_enum_framesizes = vga_enum_framesizes,
 	.vidioc_reqbufs = vb2_ioctl_reqbufs,
@@ -119,16 +136,22 @@ static const struct v4l2_ioctl_ops vga_ioctl_ops = {
 static int vga_queue_setup(struct vb2_queue *queue, unsigned int *buffers,
 			   unsigned int *planes, unsigned int sizes[], struct device *alloc_devs[])
 {
+	struct atomisp_vga_video *video = vb2_get_drv_priv(queue);
+	unsigned int bytes = video->hd ? ATOMISP_HD_BYTES : ATOMISP_VGA_BYTES;
+
 	if (*planes)
-		return *planes == 1 && sizes[0] >= ATOMISP_VGA_BYTES ? 0 : -EINVAL;
+		return *planes == 1 && sizes[0] >= bytes ? 0 : -EINVAL;
 	*planes = 1;
-	sizes[0] = ATOMISP_VGA_BYTES;
+	sizes[0] = bytes;
 	return 0;
 }
 
 static int vga_buffer_prepare(struct vb2_buffer *buffer)
 {
-	if (vb2_plane_size(buffer, 0) < ATOMISP_VGA_BYTES)
+	struct atomisp_vga_video *video = vb2_get_drv_priv(buffer->vb2_queue);
+	unsigned int bytes = video->hd ? ATOMISP_HD_BYTES : ATOMISP_VGA_BYTES;
+
+	if (vb2_plane_size(buffer, 0) < bytes)
 		return -EINVAL;
 	vb2_set_plane_payload(buffer, 0, 0);
 	return 0;
@@ -170,12 +193,14 @@ static void vga_get_frame(void *context, struct atomisp_vga_destination *frame)
 
 static void vga_frame_ready(void *context, void *cookie, unsigned int sequence, u64 timestamp)
 {
+	struct atomisp_vga_video *video = context;
 	struct atomisp_vga_buffer *buffer = cookie;
 
 	buffer->video.field = V4L2_FIELD_NONE;
 	buffer->video.sequence = sequence;
 	buffer->video.vb2_buf.timestamp = timestamp;
-	vb2_set_plane_payload(&buffer->video.vb2_buf, 0, ATOMISP_VGA_BYTES);
+	vb2_set_plane_payload(&buffer->video.vb2_buf, 0,
+			      video->hd ? ATOMISP_HD_BYTES : ATOMISP_VGA_BYTES);
 	vb2_buffer_done(&buffer->video.vb2_buf, VB2_BUF_STATE_DONE);
 }
 
@@ -185,6 +210,7 @@ static void vga_capture_work(struct work_struct *work)
 	struct atomisp_vga_destination frame = {};
 	struct atomisp_vga_capture capture = {
 		.context = video,
+		.hd = video->hd,
 		.start_sensor = mt9m114_managed_start,
 		.stop_sensor = mt9m114_managed_stop,
 	};
@@ -199,7 +225,9 @@ static void vga_capture_work(struct work_struct *work)
 		vga_get_frame(video, &frame);
 		capture.pixels = frame.pixels;
 	}
-	ret = atomisp_byt_pm_capture_vga(&capture);
+	ret = mt9m114_managed_check(capture.hd);
+	if (!ret)
+		ret = atomisp_byt_pm_capture_vga(&capture);
 	if (ret) {
 		struct atomisp_vga_buffer *buffer = frame.cookie;
 

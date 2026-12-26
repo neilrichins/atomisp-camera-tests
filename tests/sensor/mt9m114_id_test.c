@@ -23,6 +23,8 @@
 #define MT9M114_OUTPUT_WIDTH 0xc868
 #define MT9M114_OUTPUT_HEIGHT 0xc86a
 #define MT9M114_SMALL_SIZE 48
+#define MT9M114_HD_WIDTH 1280
+#define MT9M114_HD_HEIGHT 720
 #define MT9M114_AE_TRACK_ALGO 0xa804
 #define MT9M114_VIRTUAL_COARSE 0xc83c
 #define MT9M114_VIRTUAL_GAIN 0xc836
@@ -286,7 +288,23 @@ static int mt9m114_scene_exposure_readback(struct i2c_client *client)
 	return ret;
 }
 
-static int mt9m114_start_stream(struct i2c_client *client)
+static int mt9m114_write_mode(struct i2c_client *client,
+			      const struct mt9m114_test_register *mode, size_t count)
+{
+	for (size_t index = 0; index < count; index++) {
+		const struct mt9m114_test_register *entry = &mode[index];
+		int ret = mt9m114_write(client, entry->reg, entry->width, entry->value);
+
+		if (ret) {
+			dev_err(&client->dev, "RAW10 setup write failed at %#06x (%d)\n",
+				entry->reg, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int mt9m114_start_stream(struct i2c_client *client, bool hd)
 {
 	static const struct mt9m114_test_register crop[] = {
 		{ 0xc858, MT9M114_SMALL_SIZE, 2 },
@@ -307,22 +325,13 @@ static int mt9m114_start_stream(struct i2c_client *client)
 	ret = mt9m114_wait_command(client, false);
 	if (ret)
 		return ret;
-	for (unsigned int index = 0; index < ARRAY_SIZE(mt9m114_vga_raw10); index++) {
-		const struct mt9m114_test_register *entry = &mt9m114_vga_raw10[index];
-
-		ret = mt9m114_write(client, entry->reg, entry->width, entry->value);
-		if (ret) {
-			dev_err(dev, "RAW10 setup write failed at %#06x (%d)\n", entry->reg, ret);
-			return ret;
-		}
-	}
-	if (small_frame) {
-		for (unsigned int index = 0; index < ARRAY_SIZE(crop); index++) {
-			ret = mt9m114_write(client, crop[index].reg, crop[index].width, crop[index].value);
-			if (ret)
-				return ret;
-		}
-	}
+	ret = mt9m114_write_mode(client, mt9m114_vga_raw10, ARRAY_SIZE(mt9m114_vga_raw10));
+	if (!ret && hd)
+		ret = mt9m114_write_mode(client, mt9m114_hd_raw10, ARRAY_SIZE(mt9m114_hd_raw10));
+	if (!ret && small_frame)
+		ret = mt9m114_write_mode(client, crop, ARRAY_SIZE(crop));
+	if (ret)
+		return ret;
 	/* Choose the test pattern or normal mode before issuing Change-Config. */
 	if (!scene)
 		ret = mt9m114_write(client, 0xc84d, 1, 0x04);
@@ -354,8 +363,8 @@ static int mt9m114_start_stream(struct i2c_client *client)
 		ret = mt9m114_read(client, MT9M114_OUTPUT_HEIGHT, 2, &height);
 	if (ret)
 		return ret;
-	if (width != (small_frame ? MT9M114_SMALL_SIZE : 640) ||
-	    height != (small_frame ? MT9M114_SMALL_SIZE : 480))
+	if (width != (hd ? MT9M114_HD_WIDTH : small_frame ? MT9M114_SMALL_SIZE : 640) ||
+	    height != (hd ? MT9M114_HD_HEIGHT : small_frame ? MT9M114_SMALL_SIZE : 480))
 		return -EIO;
 	dev_info(dev, "sensor reported streaming state 0x31 in %ux%u RAW10 %s mode, port control %#06x\n",
 		 width, height, scene ? "live-scene" : "color-bar", output);
@@ -368,7 +377,7 @@ static int mt9m114_test_stream(struct i2c_client *client)
 	u16 before, after, standby_counter, standby_later;
 	int ret, stop;
 
-	ret = mt9m114_start_stream(client);
+	ret = mt9m114_start_stream(client, false);
 	if (ret)
 		goto standby;
 	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &before);
@@ -403,7 +412,18 @@ standby:
 	return ret;
 }
 
-int mt9m114_managed_start(void)
+int mt9m114_managed_check(bool hd)
+{
+	int ret;
+
+	mutex_lock(&managed_lock);
+	ret = managed_sensor ? 0 : -ENODEV;
+	mutex_unlock(&managed_lock);
+	return hd && scene ? -EOPNOTSUPP : ret;
+}
+EXPORT_SYMBOL_GPL(mt9m114_managed_check);
+
+int mt9m114_managed_start(bool hd)
 {
 	int ret = -ENODEV;
 
@@ -414,7 +434,7 @@ int mt9m114_managed_start(void)
 		} else {
 			mt9m114_toggle_reset(i2c_get_clientdata(managed_sensor));
 			msleep(50);
-			ret = mt9m114_start_stream(managed_sensor);
+			ret = mt9m114_start_stream(managed_sensor, hd);
 			if (ret)
 				mt9m114_set_state(managed_sensor, MT9M114_ENTER_STANDBY, MT9M114_STANDBY);
 			else

@@ -58,4 +58,26 @@ static const struct mt9m114_test_register mt9m114_vga_raw10[] = {
 	{ 0x3012, 0x0110, 2 },
 };
 
+/* Linux v6.1 mt9m114_736P_init timing with a centered 1280 x 720 crop. */
+static const struct mt9m114_test_register mt9m114_hd_raw10[] = {
+	{ 0xc980, 0x011f, 2 },
+	{ 0xc800, 0x0078, 2 },
+	{ 0xc804, 0x0357, 2 },
+	{ 0xc806, 0x050f, 2 },
+	{ 0xc808, 0x0237, 2 },
+	{ 0xc80a, 0xa07f, 2 },
+	{ 0xc80e, 0x00db, 2 },
+	{ 0xc810, 0x05bd, 2 },
+	{ MT9M114_CONFIG_FRAME_LINES, 0x0307, 2 },
+	{ 0xc814, 0x0640, 2 },
+	{ 0xc816, 0x0060, 2 },
+	{ 0xc818, 0x02db, 2 },
+	{ 0xc834, 0x0000, 2 },
+	{ 0xc854, 4, 2 }, { 0xc856, 4, 2 },
+	{ 0xc858, MT9M114_HD_WIDTH, 2 },
+	{ 0xc85a, MT9M114_HD_HEIGHT, 2 },
+	{ MT9M114_OUTPUT_WIDTH, MT9M114_HD_WIDTH, 2 },
+	{ MT9M114_OUTPUT_HEIGHT, MT9M114_HD_HEIGHT, 2 },
+};
+
 #endif

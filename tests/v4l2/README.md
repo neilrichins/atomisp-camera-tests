@@ -1,6 +1,6 @@
 # AtomISP Video4Linux2 capture trial
 
-This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers one 640 × 480 snapshot per stream start by default, with an opt-in streaming mode for supervised trials. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. Each row is 1,280 bytes, and each frame is 614,400 bytes.
+This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers one 640 × 480 snapshot per stream start by default, [1280 × 720 color-bar snapshots](#capture-720p-color-bars), and opt-in 640 × 480 streaming for supervised trials. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. At 640 × 480, each row is 1,280 bytes and each frame is 614,400 bytes.
 
 ## Build
 
@@ -39,6 +39,22 @@ rmmod mt9m114_id_test
 ```
 
 Check the kernel log for two completed 24-frame bursts, firmware termination, and verified suspend after each capture. Reboot to the stock entry after the trial. If the kernel reports unverified restoration, use the fallback reboot before another camera operation.
+
+## Capture 720p color bars
+
+Use the supervised boot and load the managed sensor and video modules as in [Capture and reopen](#capture-and-reopen). The snapshot device offers 640 × 480 and 1280 × 720 in 10-bit Bayer format (`BA10`). Select 1280 × 720 with the sensor in its default color-bar mode. The expected row length is 2,560 bytes and the expected payload is 1,843,200 bytes. Close the capture before changing formats.
+
+```bash
+v4l2-ctl -d "$node" --list-formats-ext
+v4l2-ctl -d "$node" --set-fmt-video=width=1280,height=720,pixelformat=BA10 \
+    --stream-mmap=2 --stream-poll --stream-count=1 --stream-to=bars-720p.ba10
+test "$(wc -c < bars-720p.ba10)" -eq 1843200
+v4l2-ctl -d "$node" --set-fmt-video=width=640,height=480,pixelformat=BA10
+```
+
+In the 720p mode, the larger firmware buffers span two second-level page tables in the imaging unit's memory-management unit. The video device continues to offer 640 × 480 in continuous mode. [Linux page-table implementation](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/mmu/isp_mmu.c) · [Linux sensor timing table](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/mt9m114.h)
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, two separate 720p opens returned identical 1,843,200-byte snapshots. Both contained eight complete color bars and all 921,600 valid Bayer samples. In the same supervised boot, the 640 × 480 snapshots taken before and after the 720p opens matched byte for byte, and a subsequent continuous run delivered 60 complete 640 × 480 frames. The kernel verified firmware termination and sensor standby after all five runs. An earlier 720p burst attempt returned one full frame and timed out waiting for another. The 720p snapshot path now requests one firmware frame per capture.
 
 ## Capture a live scene
 

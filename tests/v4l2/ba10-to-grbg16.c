@@ -11,10 +11,11 @@
 #define VGA_HEIGHT 480
 #define HD_WIDTH 1280
 #define HD_HEIGHT 720
+#define FULL_HEIGHT 960
 
 int main(int argc, char **argv)
 {
-	static uint8_t frame[HD_WIDTH * HD_HEIGHT * 2];
+	static uint8_t frame[HD_WIDTH * FULL_HEIGHT * 2];
 	unsigned long step = 1, skip = 0;
 	double gains[4] = { 1, 1, 1, 1 };
 	unsigned int width = VGA_WIDTH, height = VGA_HEIGHT;
@@ -28,6 +29,9 @@ int main(int argc, char **argv)
 		if (strcmp(argv[arg], "1280x720") == 0) {
 			width = HD_WIDTH;
 			height = HD_HEIGHT;
+		} else if (strcmp(argv[arg], "1280x960") == 0) {
+			width = HD_WIDTH;
+			height = FULL_HEIGHT;
 		} else if (strcmp(argv[arg], "640x480") != 0) {
 			goto usage;
 		}
@@ -114,7 +118,7 @@ int main(int argc, char **argv)
 	return EXIT_SUCCESS;
 
 usage:
-	fprintf(stderr, "Usage: %s [--size 640x480|1280x720] [--gains RED GREEN BLUE] [FRAME_STEP]\n",
+	fprintf(stderr, "Usage: %s [--size 640x480|1280x720|1280x960] [--gains RED GREEN BLUE] [FRAME_STEP]\n",
 		argv[0]);
 	return EXIT_FAILURE;
 }

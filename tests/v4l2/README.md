@@ -167,7 +167,7 @@ The tablet then streamed a live scene at 1280 × 960, switched to 1280 × 720 fo
 | 6.006 seconds | 179 | 0 | 55.0 milliseconds |
 | 60.011 seconds | 1,779 | 0 | 54.8 milliseconds |
 
-The one-minute run averaged 29.6 frames per second between the first and last frame, with 12.0% aggregate processor utilization during the capture command. Firmware termination, memory mapping restoration, and sensor standby were verified after every capture. The 1280 × 960 results cover supervised raw capture on this board. Desktop webcam applications and the color preview pipeline were tested at the resolutions described below.
+The one-minute run averaged 29.6 frames per second between the first and last frame, with 12.0% aggregate processor utilization during the capture command. Firmware termination, memory mapping restoration, and sensor standby were verified after every capture. See [Preview 1280 × 960 through the loopback](#preview-1280x960-through-the-loopback) for the application-facing capture path.
 
 ## Live color preview with FFplay
 
@@ -272,6 +272,32 @@ ffplay -an -f video4linux2 -input_format yuyv422 -video_size 1280x720 -framerate
 ```
 
 In the supervised HP test, FFplay opened the loopback as an ordinary user on an isolated X11 display. It decoded 241 distinct live 1280 × 720 YUYV frames over 16.833 seconds, at about 14.3 frames per second. The longest interval was 244 milliseconds. Aggregate processor utilization during the preview command was 62.6%, including capture, conversion, the loopback writer, and FFplay. No preview frames were saved. The driver verified firmware termination and sensor standby after the producer stopped.
+
+### Preview 1280x960 through the loopback
+
+Use the [1280 × 960 source build](#capture-at-1280x960) and load the video module with `full_height=1 continuous=1 stream_seconds=45`. Configure the dedicated loopback as above. The bridge converts every second camera frame and uses a nominal preview rate of 15 frames per second.
+
+```bash
+sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16 540 1280x960
+```
+
+In another terminal, wait for the capture format to report `YUYV` at 1280 × 960. Set the loopback rate each time the bridge starts.
+
+```bash
+v4l2-ctl -d "$loopback" --get-fmt-video
+sudo v4l2-ctl -d "$loopback" --set-parm=15
+ffplay -an -f video4linux2 -input_format yuyv422 -video_size 1280x960 -framerate 15 "$loopback"
+```
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, FFplay ran as an ordinary user with software rendering on an isolated X11 display. The camera switched from 1280 × 960 to 1280 × 720 and back with the same modules loaded. Every measured frame had a distinct checksum.
+
+| Preview run | Frames | Measured rate | Longest frame interval | Aggregate processor utilization |
+| --- | ---: | ---: | ---: | ---: |
+| 1280 × 960, first open | 237 | 13.58 frames/s | 148 ms | 79.9% |
+| 1280 × 720, control | 248 | 14.38 frames/s | 200 ms | 70.9% |
+| 1280 × 960, reopened | 247 | 13.64 frames/s | 102 ms | 82.5% |
+
+Processor utilization covers capture, conversion, loopback, and preview together across all cores. All three runs verified firmware termination, memory mapping restoration, and sensor standby. The 1280 × 960 application test used FFplay. No live frames were saved.
 
 ### 720p preview processor profile
 

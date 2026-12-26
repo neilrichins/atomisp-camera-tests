@@ -239,6 +239,20 @@ ffplay -an -f video4linux2 -input_format yuyv422 -video_size 1280x720 -framerate
 
 In the supervised HP test, FFplay opened the loopback as an ordinary user on an isolated X11 display. It decoded 241 distinct live 1280 × 720 YUYV frames over 16.833 seconds, at about 14.3 frames per second. The longest interval was 244 milliseconds. Aggregate processor utilization during the preview command was 62.6%, including capture, conversion, the loopback writer, and FFplay. No preview frames were saved. The driver verified firmware termination and sensor standby after the producer stopped.
 
+### 720p preview processor profile
+
+The same HP and kernel ran three 720p previews in one supervised boot. Each run used the same frame-selection rate, YUYV loopback, and FFplay with software rendering on an isolated X11 display. Processor time is summed across cores, so it can exceed elapsed time. The rotated trial reversed the Bayer sample order before demosaicing and selected the corresponding GBRG input phase. The conventional path rotated the demosaiced image. The two paths produced byte-identical YUYV output on the synthetic color-bar reference. [FFmpeg Bayer pixel formats](https://ffmpeg.org/doxygen/trunk/pixfmt_8h_source.html)
+
+| Run | Bayer converter | FFmpeg bridge | FFplay | Total processor utilization | FFplay frames | Longest frame interval |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Conventional, first | 3.21 CPU s | 10.72 CPU s | 29.87 CPU s | 68.0% | 235 | 138 ms |
+| Rotate before demosaicing | 3.53 CPU s | 9.03 CPU s | 33.06 CPU s | 71.4% | 259 | 114 ms |
+| Conventional, repeat | 3.05 CPU s | 10.61 CPU s | 32.59 CPU s | 72.2% | 259 | 133 ms |
+
+Both matched 259-frame runs delivered about 14.4 frames per second. The rotated run saved 1.10 CPU-seconds across the converter and bridge. FFplay was the largest measured process, and the difference in total processor utilization was smaller than the spread between the two conventional runs. These results cover software rendering and FFplay's frame instrumentation.
+
+In a separate Cheese reopen test, the rotated feed delivered 225 full 720p frames over 15.545 seconds on the first open, with zero skipped sequence numbers. The second open failed the continuity check on the same virtual device. The physical camera continued streaming during that attempt, and both opens verified firmware termination and sensor standby after capture.
+
 For a longer supervised live preview, load the video module with `continuous=1 stream_seconds=90` and pass `3480` as the bridge's frame count. Keep the one-time boot, watchdog, and stock fallback in place.
 
 With the older Debian `v4l2loopback` 0.12.7 module and the FFmpeg writer, exclusive mode can leave the virtual device without output capability after both clients close. If that happens, unload and reload the dedicated `v4l2loopback` module and recheck its device number. The AtomISP driver and sensor modules can stay loaded.

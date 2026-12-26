@@ -40,6 +40,16 @@ rmmod mt9m114_id_test
 
 Check the kernel log for two completed 24-frame bursts, firmware termination, and verified suspend after each capture. Reboot to the stock entry after the trial. If the kernel reports unverified restoration, use the fallback reboot before another camera operation.
 
+## Capture a live scene
+
+For a lit scene, load the sensor in managed mode with its verified manual exposure. Use this command in place of the sensor `insmod` in the capture procedure above, then repeat the same two independent captures.
+
+```sh
+insmod ../sensor/mt9m114_id_test.ko reset_gpio=1 managed=1 scene=1 scene_manual=1
+```
+
+Check for `live-scene mode` in the sensor log. The output files contain the raw Bayer mosaic. To view them as color images, demosaic the `BA10` data and rotate the preview 180 degrees if needed for the sensor's mounting orientation. The capture device returns the sensor's native orientation.
+
 ## Architecture
 
 The video module uses the Linux videobuf2 memory-mapped queue. The [ownership backend](../ownership/byt_pm_backend.c) holds the hardware claim for the capture, validates the firmware's returned descriptors and pixel data, then copies the final frame into the queued V4L2 buffer. The [sensor driver](../sensor/mt9m114_id_test.c) starts the built-in pattern once the AtomISP receiver is ready and returns the sensor to standby during teardown. The ownership backend verifies firmware termination and register restoration before suspending the imaging unit.
@@ -49,3 +59,5 @@ The module implements bounded raw Bayer capture. Applications that require conti
 ## Result
 
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, two separate `v4l2-ctl` opens in one boot each returned one 614,400-byte frame. Both frames contained the same white, yellow, cyan, and green bars. They matched byte for byte, and all 307,200 samples in each frame were within the 10-bit range. The kernel reported 24 of 24 firmware buffers returned per capture, successful firmware termination after the stream-stop timeout, register restoration, and sensor standby. This trial used only the sensor's built-in test pattern.
+
+A separate live-scene trial on the same board and kernel returned two distinct 614,400-byte frames from two separate opens of `/dev/video0` in one boot. Both decoded images showed the scene clearly, and each raw frame contained 307,200 valid samples spanning the full 10-bit range. The kernel confirmed live-scene mode, a complete 24-frame firmware burst, successful firmware termination, and sensor standby for both opens.

@@ -125,6 +125,7 @@
 /* Native packet layout needs 98 pages at this resolution. Leave room for extra packets. */
 #define BYT_FW_VGA_INPUT_BUFFER_PAGES 128
 #define BYT_FW_HD_INPUT_BUFFER_PAGES 384
+#define BYT_FW_4_3_INPUT_BUFFER_PAGES 448
 #define BYT_FW_VGA_PREVIEW_WIDTH 64
 #define BYT_FW_VGA_PREVIEW_HEIGHT 48
 #define BYT_FW_HOST_COMMAND_READY 1
@@ -558,7 +559,7 @@ struct byt_fw_copy_layout {
 	u32 second_descriptor;
 };
 
-static struct byt_fw_copy_layout byt_copy_layout(bool vga, bool hd, bool hd_stream)
+static struct byt_fw_copy_layout byt_copy_layout(bool vga, u16 height, bool streaming)
 {
 	struct byt_fw_copy_layout layout = {
 		.width = vga ? ATOMISP_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH,
@@ -567,18 +568,22 @@ static struct byt_fw_copy_layout byt_copy_layout(bool vga, bool hd, bool hd_stre
 		.input_pages = vga ? BYT_FW_VGA_INPUT_BUFFER_PAGES : BYT_FW_MIPI_BUFFER_PAGES,
 	};
 
-	if (hd) {
+	if (height > ATOMISP_VGA_HEIGHT) {
 		layout.width = ATOMISP_HD_WIDTH;
-		layout.height = ATOMISP_HD_HEIGHT;
+		layout.height = height;
 		layout.stride = ATOMISP_HD_STRIDE;
-		layout.input_pages = BYT_FW_HD_INPUT_BUFFER_PAGES;
+		layout.input_pages = height == ATOMISP_4_3_HEIGHT ?
+			BYT_FW_4_3_INPUT_BUFFER_PAGES : BYT_FW_HD_INPUT_BUFFER_PAGES;
 	}
 	layout.frame_pages = DIV_ROUND_UP(layout.height * layout.stride, SZ_4K);
 	layout.input = BYT_FW_OUTPUT_FRAME_ADDRESS + layout.frame_pages * SZ_4K;
 	layout.second_descriptor = layout.input + BYT_FW_COPY_INPUT_COUNT * layout.input_pages * SZ_4K;
-	if (hd_stream) {
-		/* Keep the output pair below one leaf boundary and the receiver pair above it. */
+	if (height > ATOMISP_VGA_HEIGHT && streaming) {
+		/* Keep each output buffer within one leaf and the input pair in the next. */
 		layout.second_descriptor = layout.input;
+		if (height == ATOMISP_4_3_HEIGHT)
+			layout.second_descriptor = ALIGN(layout.second_descriptor,
+							 BYT_MMU_ENTRIES * SZ_4K);
 		layout.input = ALIGN(layout.second_descriptor + (1 + layout.frame_pages) * SZ_4K,
 				     BYT_MMU_ENTRIES * SZ_4K);
 	}
@@ -785,7 +790,7 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 	struct atomisp_byt_pm *pm = trial->pm;
 	struct byt_fw_ring_state *events = &handoff->events;
 	const bool streaming = trial->capture && trial->capture->should_stop;
-	const bool hd_streaming = streaming && trial->capture->hd;
+	const bool hd_streaming = streaming && trial->capture->height > ATOMISP_VGA_HEIGHT;
 	unsigned int target = trial->copy_burst ? BYT_FW_COPY_BURST_FRAMES : (trial->copy_pair ? 2 : 1);
 	unsigned int timeout_ms = trial->copy_burst ? BYT_FW_COPY_BURST_MS : BYT_FW_COPY_FRAME_MS;
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
@@ -802,7 +807,7 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 	/* Allow the sensor module's ACPI power transitions while the ISP owns the window. */
 	iosf_mbi_punit_release();
 	if (trial->capture) {
-		ret = trial->capture->start_sensor(trial->capture->hd,
+		ret = trial->capture->start_sensor(trial->capture->height,
 						  trial->capture->exposure_lines);
 		if (ret)
 			goto stop_waiting;
@@ -1049,7 +1054,7 @@ static int byt_test_buffer_handoff(struct byt_mmu_trial *trial, void __iomem *dm
 	else
 		pci_info(pm->graphics, "AtomISP firmware consumed the port 1 MIPI buffer-ready event (queue %u -> %u)\n",
 			 state->events.old_index, state->events.new_index);
-	if (trial->capture && trial->capture->hd && trial->capture->should_stop) {
+	if (trial->capture && trial->capture->height > ATOMISP_VGA_HEIGHT && trial->capture->should_stop) {
 		/* Preload the second output into the fresh ring before the pipeline starts. */
 		ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC, dmem + BYT_FW_OUTPUT_ELEMENTS,
 				     BYT_FW_OUTPUT_QUEUE_SIZE, trial->layout.second_descriptor,
@@ -2065,8 +2070,8 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		.copy_burst = copy_burst,
 		.copy_scene = copy_scene,
 		.capture = capture,
-		.layout = byt_copy_layout(copy_vga, capture && capture->hd,
-					  capture && capture->hd && capture->should_stop),
+		.layout = byt_copy_layout(copy_vga, capture ? capture->height : 0,
+					  capture && capture->should_stop),
 	};
 	const struct byt_fw_copy_layout *layout = &trial.layout;
 	struct page **pages, **data;
@@ -2221,7 +2226,7 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 			ret = frame_result;
 	}
 
-	if (!ret && capture && capture->hd && !capture->should_stop) {
+	if (!ret && capture && capture->height > ATOMISP_VGA_HEIGHT && !capture->should_stop) {
 		if (!trial.frame_returned || trial.burst_completed != 1)
 			ret = -ENODATA;
 		else
@@ -2256,8 +2261,8 @@ static int byt_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
 	};
 	const u8 *data;
 	unsigned int data_pages = BYT_FW_PAGES;
-	const struct byt_fw_copy_layout layout = byt_copy_layout(true, capture && capture->hd,
-							     capture && capture->hd && capture->should_stop);
+	const struct byt_fw_copy_layout layout = byt_copy_layout(true, capture ? capture->height : 0,
+							     capture && capture->should_stop);
 	int ret;
 
 	if (operation != ATOMISP_FW_STAGE)
@@ -2275,7 +2280,7 @@ static int byt_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
 	if (operation == ATOMISP_FW_COPY_VGA_PAIR || operation == ATOMISP_FW_COPY_VGA_BURST ||
 	    operation == ATOMISP_FW_COPY_VGA_SCENE)
 		data_pages += 1 + layout.frame_pages;
-	if (capture && capture->hd && capture->should_stop)
+	if (capture && capture->height > ATOMISP_VGA_HEIGHT && capture->should_stop)
 		data_pages = layout.input / SZ_4K + BYT_FW_COPY_INPUT_COUNT * layout.input_pages - 1;
 
 	ret = request_firmware_direct(&firmware, BYT_FW_NAME, device);
@@ -2327,6 +2332,9 @@ int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture)
 
 	if (!capture || !capture->start_sensor || !capture->stop_sensor)
 		return -EINVAL;
+	if (capture->height != ATOMISP_VGA_HEIGHT && capture->height != ATOMISP_HD_HEIGHT &&
+	    capture->height != ATOMISP_4_3_HEIGHT)
+		return -EINVAL;
 	if (capture->should_stop) {
 		if (!capture->get_frame || !capture->frame_ready ||
 		    !capture->stream_seconds || capture->stream_seconds > ATOMISP_VGA_MAX_STREAM_SECONDS)
@@ -2352,7 +2360,7 @@ int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture)
 	if (ret)
 		goto unlock;
 	ret = byt_trial_firmware(pm, &pm->graphics->dev,
-				 capture->hd && !capture->should_stop ? ATOMISP_FW_COPY_VGA :
+				 capture->height > ATOMISP_VGA_HEIGHT && !capture->should_stop ? ATOMISP_FW_COPY_VGA :
 							      ATOMISP_FW_COPY_VGA_SCENE, capture);
 	if (pm->model.state == ATOMISP_ACTIVE) {
 		int suspend_ret = transition_locked(pm, BYT_ISP_POWER_ON, atomisp_suspend);

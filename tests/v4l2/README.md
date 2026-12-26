@@ -1,6 +1,6 @@
 # AtomISP Video4Linux2 capture trial
 
-This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers snapshots and opt-in supervised streaming at 640 × 480 and 1280 × 720. The device starts in 640 × 480 snapshot mode. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. At 640 × 480, each row is 1,280 bytes and each frame is 614,400 bytes.
+This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers snapshots and opt-in supervised streaming at 640 × 480 and 1280 × 720. A [source build also supports 1280 × 960](#capture-at-1280x960) with `full_height=1`. The device starts in 640 × 480 snapshot mode. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. At 640 × 480, each row is 1,280 bytes and each frame is 614,400 bytes.
 
 ## Build
 
@@ -134,6 +134,40 @@ Check for two `STREAMOFF succeeded` reports and two `AtomISP streaming completed
 The `v0.1.0-test.2` modules captured matching reference color-bar snapshots at both resolutions and streamed 75 complete color-bar frames at 1280 × 720 and 60 at 640 × 480. With the same live sensor bind, the device then streamed 347 frames over 12.027 seconds at 1280 × 720, switched to 319 frames over 5.006 seconds at 640 × 480, and returned to 1280 × 720 for 145 frames over 5.006 seconds. None of the live runs reported a sequence gap. The longest gaps in the two 720p runs were 36.4 and 43.5 milliseconds. The capture command used 15.3% and 11.4% aggregate processor time in those runs. All seven captures verified firmware termination, memory mapping restoration, and sensor standby.
 
 For the endurance test, load the video module with `continuous=1 stream_seconds=75` and pass `60` as the checker's duration. This leaves time for stream startup and shutdown. With the released modules and the same sensor bind, the first 1280 × 720 live run delivered 1,728 frames over 60.000 seconds, and a fresh open delivered 1,728 over 60.017 seconds. Both ran at approximately 28.8 frames per second with zero sequence gaps. The longest intervals were 36.8 and 41.3 milliseconds. Aggregate processor utilization was 10.7% and 9.8% during the respective capture commands. Both streams stopped cleanly, with firmware termination, memory mapping restoration, and sensor standby verified.
+
+## Capture at 1280x960
+
+Build the modules from the same source revision using the [supervised installation guide](../../INSTALL.md). The prebuilt `v0.1.0-test.2` release predates this mode. With the managed sensor loaded in its default color-bar mode, load the video module with `full_height=1` and set `node` to the diagnostic device. The 4:3 mode reads 968 active sensor rows and delivers 960 output rows. The driver reports a 2,560-byte row stride and a 2,457,600-byte frame in `BA10`.
+
+```bash
+insmod "$MODULES/atomisp_vga_v4l2.ko" full_height=1
+v4l2-ctl --list-devices
+```
+
+```bash
+set -euo pipefail
+v4l2-ctl -d "$node" --list-formats-ext
+v4l2-ctl -d "$node" --set-fmt-video=width=1280,height=960,pixelformat=BA10 --get-fmt-video
+timeout 10s v4l2-ctl -d "$node" --stream-mmap=2 --stream-poll \
+    --stream-count=1 --stream-to=bars-1280x960.ba10
+test "$(wc -c < bars-1280x960.ba10)" -eq 2457600
+printf '%s\n' '0fb70fba511f365136b1af8a9855afbac570544ffce927998df56fb21e79616f  bars-1280x960.ba10' |
+    sha256sum --check
+```
+
+For live streaming, switch to the [managed manual exposure setup](#capture-a-live-scene) and load the video module with `full_height=1 continuous=1 stream_seconds=75`. Select 1280 × 960 again and run the [stream checker](#stream-and-reopen) for 60 seconds. The software accepts 1 through 995 exposure lines in this mode. The test used 200 lines.
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, three separate 1280 × 960 color-bar snapshots matched byte for byte. All 960 rows contained the expected pattern. The 640 × 480 and 1280 × 720 control snapshots matched their reference checksums. Two separate 1280 × 960 color-bar streams delivered 60 and 90 frames, and every delivered frame matched the snapshot checksum.
+
+The tablet then streamed a live scene at 1280 × 960, switched to 1280 × 720 for 145 frames over 5.003 seconds, and returned to 1280 × 960 for two more opens. The stream checker compared live frames in memory.
+
+| 1280 × 960 run duration | Complete frames | Skipped sequence numbers | Longest frame interval |
+| --- | ---: | ---: | ---: |
+| 10.025 seconds | 298 | 0 | 54.2 milliseconds |
+| 6.006 seconds | 179 | 0 | 55.0 milliseconds |
+| 60.011 seconds | 1,779 | 0 | 54.8 milliseconds |
+
+The one-minute run averaged 29.6 frames per second between the first and last frame, with 12.0% aggregate processor utilization during the capture command. Firmware termination, memory mapping restoration, and sensor standby were verified after every capture. The 1280 × 960 results cover supervised raw capture on this board. Desktop webcam applications and the color preview pipeline were tested at the resolutions described below.
 
 ## Live color preview with FFplay
 

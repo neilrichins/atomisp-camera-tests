@@ -25,12 +25,15 @@
 #define MT9M114_SMALL_SIZE 48
 #define MT9M114_HD_WIDTH 1280
 #define MT9M114_HD_HEIGHT 720
+#define MT9M114_4_3_HEIGHT 960
+#define MT9M114_VGA_HEIGHT 480
 #define MT9M114_AE_TRACK_ALGO 0xa804
 #define MT9M114_VIRTUAL_COARSE 0xc83c
 #define MT9M114_VIRTUAL_GAIN 0xc836
 #define MT9M114_CONFIG_FRAME_LINES 0xc812
 #define MT9M114_VGA_FRAME_LINES 1280
 #define MT9M114_HD_FRAME_LINES 775
+#define MT9M114_4_3_FRAME_LINES 997
 #define MT9M114_DEFAULT_EXPOSURE_LINES 450
 #define MT9M114_SENSOR_FRAME_LINES 0x300a
 #define MT9M114_SENSOR_COARSE 0x3012
@@ -304,7 +307,7 @@ static int mt9m114_write_mode(struct i2c_client *client,
 	return 0;
 }
 
-static int mt9m114_start_stream(struct i2c_client *client, bool hd, u16 exposure_lines)
+static int mt9m114_start_stream(struct i2c_client *client, u16 capture_height, u16 exposure_lines)
 {
 	static const struct mt9m114_test_register crop[] = {
 		{ 0xc858, MT9M114_SMALL_SIZE, 2 },
@@ -326,8 +329,10 @@ static int mt9m114_start_stream(struct i2c_client *client, bool hd, u16 exposure
 	if (ret)
 		return ret;
 	ret = mt9m114_write_mode(client, mt9m114_vga_raw10, ARRAY_SIZE(mt9m114_vga_raw10));
-	if (!ret && hd)
+	if (!ret && capture_height == MT9M114_HD_HEIGHT)
 		ret = mt9m114_write_mode(client, mt9m114_hd_raw10, ARRAY_SIZE(mt9m114_hd_raw10));
+	if (!ret && capture_height == MT9M114_4_3_HEIGHT)
+		ret = mt9m114_write_mode(client, mt9m114_4_3_raw10, ARRAY_SIZE(mt9m114_4_3_raw10));
 	if (!ret && small_frame)
 		ret = mt9m114_write_mode(client, crop, ARRAY_SIZE(crop));
 	if (ret)
@@ -363,8 +368,9 @@ static int mt9m114_start_stream(struct i2c_client *client, bool hd, u16 exposure
 		ret = mt9m114_read(client, MT9M114_OUTPUT_HEIGHT, 2, &height);
 	if (ret)
 		return ret;
-	if (width != (hd ? MT9M114_HD_WIDTH : small_frame ? MT9M114_SMALL_SIZE : 640) ||
-	    height != (hd ? MT9M114_HD_HEIGHT : small_frame ? MT9M114_SMALL_SIZE : 480))
+	if (width != (capture_height > MT9M114_VGA_HEIGHT ? MT9M114_HD_WIDTH :
+				 small_frame ? MT9M114_SMALL_SIZE : 640) ||
+	    height != (small_frame ? MT9M114_SMALL_SIZE : capture_height))
 		return -EIO;
 	dev_info(dev, "sensor reported streaming state 0x31 in %ux%u RAW10 %s mode, port control %#06x\n",
 		 width, height, scene ? "live-scene" : "color-bar", output);
@@ -377,7 +383,7 @@ static int mt9m114_test_stream(struct i2c_client *client)
 	u16 before, after, standby_counter, standby_later;
 	int ret, stop;
 
-	ret = mt9m114_start_stream(client, false, scene_manual ? READ_ONCE(scene_exposure_lines) : 0);
+	ret = mt9m114_start_stream(client, MT9M114_VGA_HEIGHT, scene_manual ? READ_ONCE(scene_exposure_lines) : 0);
 	if (ret)
 		goto standby;
 	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &before);
@@ -412,7 +418,7 @@ standby:
 	return ret;
 }
 
-int mt9m114_managed_prepare(bool hd, u16 *exposure_lines)
+int mt9m114_managed_prepare(u16 height, u16 *exposure_lines)
 {
 	const u16 lines = scene_manual ? READ_ONCE(scene_exposure_lines) : 0;
 	int ret = 0;
@@ -420,9 +426,10 @@ int mt9m114_managed_prepare(bool hd, u16 *exposure_lines)
 	mutex_lock(&managed_lock);
 	if (!managed_sensor)
 		ret = -ENODEV;
-	else if (hd && scene && !scene_manual)
+	else if (height > MT9M114_VGA_HEIGHT && scene && !scene_manual)
 		ret = -EOPNOTSUPP;
-	else if (hd && lines > MT9M114_HD_FRAME_LINES - 2)
+	else if ((height == MT9M114_HD_HEIGHT && lines > MT9M114_HD_FRAME_LINES - 2) ||
+		 (height == MT9M114_4_3_HEIGHT && lines > MT9M114_4_3_FRAME_LINES - 2))
 		ret = -ERANGE;
 	else
 		*exposure_lines = lines;
@@ -431,7 +438,7 @@ int mt9m114_managed_prepare(bool hd, u16 *exposure_lines)
 }
 EXPORT_SYMBOL_GPL(mt9m114_managed_prepare);
 
-int mt9m114_managed_start(bool hd, u16 exposure_lines)
+int mt9m114_managed_start(u16 height, u16 exposure_lines)
 {
 	int ret = -ENODEV;
 
@@ -442,7 +449,7 @@ int mt9m114_managed_start(bool hd, u16 exposure_lines)
 		} else {
 			mt9m114_toggle_reset(i2c_get_clientdata(managed_sensor));
 			msleep(50);
-			ret = mt9m114_start_stream(managed_sensor, hd, exposure_lines);
+			ret = mt9m114_start_stream(managed_sensor, height, exposure_lines);
 			if (ret)
 				mt9m114_set_state(managed_sensor, MT9M114_ENTER_STANDBY, MT9M114_STANDBY);
 			else

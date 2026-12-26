@@ -4,8 +4,8 @@
 
 #include <linux/types.h>
 
-int mt9m114_managed_prepare(bool hd, u16 *exposure_lines);
-int mt9m114_managed_start(bool hd, u16 exposure_lines);
+int mt9m114_managed_prepare(u16 height, u16 *exposure_lines);
+int mt9m114_managed_start(u16 height, u16 exposure_lines);
 int mt9m114_managed_stop(void);
 
 #endif

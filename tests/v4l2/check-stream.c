@@ -157,10 +157,10 @@ int main(int argc, char **argv)
 
 	frame_bytes = (size_t)pix->width * pix->height * 2;
 	if (!((pix->width == 640 && pix->height == 480) ||
-	      (pix->width == 1280 && pix->height == 720)) ||
+	      (pix->width == 1280 && (pix->height == 720 || pix->height == 960))) ||
 	    pix->pixelformat != V4L2_PIX_FMT_SGRBG10 ||
 	    pix->bytesperline != pix->width * 2 || pix->sizeimage != frame_bytes) {
-		fprintf(stderr, "Expected 16-bit BA10 buffers at 640x480 or 1280x720\n");
+		fprintf(stderr, "Expected 16-bit BA10 buffers at 640x480, 1280x720 or 1280x960\n");
 		goto out;
 	}
 	previous = malloc(frame_bytes);

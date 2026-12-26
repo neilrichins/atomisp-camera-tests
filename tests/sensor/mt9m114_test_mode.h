@@ -86,4 +86,24 @@ static const struct mt9m114_test_register mt9m114_hd_raw10[] = {
 	{ 0xc88c, 30 << 8, 2 },
 };
 
+/*
+ * Linux v6.1 MT9M114 full-size timing with a centered 1280 x 960 crop.
+ * Use 968 active rows for 960 output rows, following the tested 720p layout.
+ */
+static const struct mt9m114_test_register mt9m114_4_3_raw10[] = {
+	{ 0xc800, 4, 2 }, { 0xc804, 971, 2 },
+	{ 0xc806, 0x050f, 2 },
+	{ 0xc80e, 0x00db, 2 }, { 0xc810, 0x05b3, 2 },
+	{ MT9M114_CONFIG_FRAME_LINES, MT9M114_4_3_FRAME_LINES, 2 },
+	{ 0xc814, 0x0644, 2 }, { 0xc816, 0x0060, 2 },
+	{ 0xc818, 963, 2 },
+	{ 0xc834, 0x0000, 2 },
+	{ 0xc854, 4, 2 }, { 0xc856, 4, 2 },
+	{ 0xc858, MT9M114_HD_WIDTH, 2 },
+	{ 0xc85a, MT9M114_4_3_HEIGHT, 2 },
+	{ MT9M114_OUTPUT_WIDTH, MT9M114_HD_WIDTH, 2 },
+	{ MT9M114_OUTPUT_HEIGHT, MT9M114_4_3_HEIGHT, 2 },
+	{ 0xc88e, 30 << 8, 2 }, { 0xc88c, 30 << 8, 2 },
+};
+
 #endif

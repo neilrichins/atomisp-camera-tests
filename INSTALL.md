@@ -177,7 +177,7 @@ test "$(wc -c < bars.ba10)" -eq 614400
 journalctl -k -b --no-pager -g 'firmware termination|sensor standby|unverified'
 ```
 
-Check for successful firmware termination and verified sensor standby. If restoration is unverified, return to the stock boot before doing another camera operation. See the [capture guide](tests/v4l2/README.md) for snapshots, raw streaming at both resolutions, and preview applications.
+Check for successful firmware termination and verified sensor standby. If restoration is unverified, return to the stock boot before doing another camera operation. See the [capture guide](tests/v4l2/README.md) for snapshots, raw streaming, and preview applications. For 1280 × 960 raw capture, use the [source build](#build-from-source) and the [1280 × 960 procedure](tests/v4l2/README.md#capture-at-1280x960).
 
 ## 4. Return to stock and remove the test files
 

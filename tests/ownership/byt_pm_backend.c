@@ -122,6 +122,7 @@
 #define BYT_FW_COPY_FRAME_WIDTH 48
 #define BYT_FW_COPY_FRAME_HEIGHT 48
 #define BYT_FW_COPY_FRAME_STRIDE 256
+#define BYT_FW_VGA_STREAM_MS 20000
 #define BYT_FW_VGA_WIDTH ATOMISP_VGA_WIDTH
 #define BYT_FW_VGA_HEIGHT ATOMISP_VGA_HEIGHT
 #define BYT_FW_VGA_STRIDE ATOMISP_VGA_STRIDE
@@ -571,6 +572,7 @@ struct byt_mmu_trial {
 	bool copy_scene;
 	const struct atomisp_vga_capture *capture;
 	bool sensor_started;
+	bool capture_stopped;
 	unsigned int burst_completed;
 	void *burst_descriptors[2];
 	struct page **burst_frames[2];
@@ -730,7 +732,8 @@ static void byt_fw_trace_copy(struct byt_mmu_trial *trial, void __iomem *dmem, c
 }
 
 static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, bool returned,
-			       bool vga, unsigned int frame_number, bool scene);
+			       bool vga, unsigned int frame_number, bool scene, bool quiet);
+static void byt_fw_copy_scene(u8 *target, struct page **pages);
 
 static void byt_fw_prepare_frame(struct page **frame, unsigned int page_count)
 {
@@ -748,10 +751,12 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 	const u32 descriptors[] = { BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS, BYT_FW_SECOND_DESCRIPTOR_ADDRESS };
 	struct atomisp_byt_pm *pm = trial->pm;
 	struct byt_fw_ring_state *events = &handoff->events;
+	const bool streaming = trial->capture && trial->capture->should_stop;
 	unsigned int target = trial->copy_burst ? BYT_FW_COPY_BURST_FRAMES : (trial->copy_pair ? 2 : 1);
 	unsigned int timeout_ms = trial->copy_burst ? BYT_FW_COPY_BURST_MS : BYT_FW_COPY_FRAME_MS;
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	unsigned long next_snapshot = jiffies;
+	unsigned long stream_limit = jiffies + msecs_to_jiffies(BYT_FW_VGA_STREAM_MS);
 	unsigned int count = 0, timer_events = 0, completed = 0;
 	u64 first_done = 0, last_done = 0;
 	u32 previous_packets = U32_MAX, previous_status = U32_MAX;
@@ -769,7 +774,16 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 		trial->sensor_started = true;
 	}
 	do {
-		if (time_after_eq(jiffies, next_snapshot)) {
+		if (streaming && trial->capture->should_stop(trial->capture->context)) {
+			trial->capture_stopped = true;
+			ret = 0;
+			break;
+		}
+		if (streaming && time_after_eq(jiffies, stream_limit)) {
+			ret = -ETIME;
+			break;
+		}
+		if (!streaming && time_after_eq(jiffies, next_snapshot)) {
 			u32 packets = readl(trial->frame_receiver + 0x2028);
 			u32 status = readl(trial->frame_receiver + 0x0204);
 
@@ -787,12 +801,12 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 			count++;
 			if (event_type == 12)
 				timer_events++;
-			else
+			else if (!streaming)
 				pci_info(pm->graphics, "AtomISP raw-copy received firmware event %#010x\n", event);
 			ret = byt_fw_notify(dmem, events, BYT_FW_COPY_EVENT_DRAINED);
 			if (ret)
 				break;
-			if (event_type == 13)
+			if (!streaming && event_type == 13)
 				byt_fw_trace_copy(trial, dmem, "end-of-frame");
 			frame_event |= event_type == 0;
 		} else if (ret != -EAGAIN) {
@@ -813,14 +827,15 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 						trial->frame_returned = true;
 					ret = byt_fw_notify(dmem, events, BYT_FW_COPY_OUTPUT_DRAINED);
 				}
-				pci_info(pm->graphics, "AtomISP raw-copy returned output descriptor, matched=%u frame=%u\n",
-					 !ret, completed + 1);
+				if (!streaming || ret)
+					pci_info(pm->graphics, "AtomISP raw-copy returned output descriptor, matched=%u frame=%u\n",
+						 !ret, completed + 1);
 				if (ret)
 					break;
 				last_done = ktime_get_ns();
 				if (!completed)
 					first_done = last_done;
-				if (completed + 1 < target) {
+				if (streaming || completed + 1 < target) {
 					u32 next = descriptors[(slot + 1) % ARRAY_SIZE(descriptors)];
 
 					ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC,
@@ -838,10 +853,22 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 					for (unsigned int index = 0; index < BYT_FW_VGA_FRAME_PAGES; index++)
 						clflush_cache_range(page_address(returned[index]), PAGE_SIZE);
 					ret = byt_fw_report_frame(pm, returned, true, true, completed + 1,
-								  trial->copy_scene);
+								  trial->copy_scene, streaming);
 					if (ret)
 						break;
-					if (completed + ARRAY_SIZE(descriptors) < target) {
+					if (streaming) {
+						struct atomisp_vga_destination frame = {};
+						const struct atomisp_vga_capture *capture = trial->capture;
+
+						capture->get_frame(capture->context, &frame);
+						if (frame.pixels) {
+							byt_fw_copy_scene(frame.pixels, returned);
+							capture->frame_ready(capture->context, frame.cookie,
+									     completed, last_done);
+						}
+						deadline = jiffies + msecs_to_jiffies(timeout_ms);
+					}
+					if (streaming || completed + ARRAY_SIZE(descriptors) < target) {
 						void *buffer = trial->burst_descriptors[slot];
 						u32 address = slot ? BYT_FW_SECOND_FRAME_ADDRESS :
 								     BYT_FW_OUTPUT_FRAME_ADDRESS;
@@ -853,7 +880,7 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 					}
 				}
 				trial->burst_completed = ++completed;
-				if (completed == target)
+				if (!streaming && completed == target)
 					break;
 				frame_event = false;
 			}
@@ -866,7 +893,10 @@ stop_waiting:
 	byt_fw_trace_copy(trial, dmem, "before-stop");
 	pci_info(pm->graphics, "AtomISP raw-copy wait result %d, events=%u timers=%u, output consumer=%u\n",
 		 ret, count, timer_events, readb(dmem + BYT_FW_OUTPUT_DESC + 2));
-	if (trial->copy_burst)
+	if (streaming)
+		pci_info(pm->graphics, "AtomISP streaming completed %u frames over %llu us, result %d\n",
+			 completed, first_done ? (last_done - first_done) / NSEC_PER_USEC : 0, ret);
+	else if (trial->copy_burst)
 		pci_info(pm->graphics, "AtomISP raw-copy burst completed %u/%u frames, first-to-last %llu us\n",
 			 completed, target, first_done ? (last_done - first_done) / NSEC_PER_USEC : 0);
 	return ret;
@@ -1100,12 +1130,15 @@ static int byt_start_firmware(struct byt_mmu_trial *trial, bool *retain_bases)
 			pci_info(pm->graphics, "AtomISP scalar firmware reported initialized\n");
 		if (!ret && trial->buffer_handoff)
 			ret = byt_test_buffer_handoff(trial, dmem, &handoff);
-		if (trial->copy_vga && trial->frame_returned && trial->stream_stop_consumed) {
+		if (trial->copy_vga && (trial->frame_returned || trial->capture_stopped) &&
+		    trial->stream_stop_consumed) {
 			int terminate_ret = byt_fw_terminate_copy(pm, ctrl, dmem, dma);
 
 			/* The application path accepts the verified termination fallback. */
 			if (trial->capture && ret == -ETIMEDOUT &&
-			    trial->burst_completed == BYT_FW_COPY_BURST_FRAMES && !terminate_ret)
+			    (trial->capture_stopped ||
+			     (!trial->capture->should_stop &&
+			      trial->burst_completed == BYT_FW_COPY_BURST_FRAMES)) && !terminate_ret)
 				ret = 0;
 			else if (!ret)
 				ret = terminate_ret;
@@ -1836,7 +1869,7 @@ static u16 byt_fw_frame_sample(struct page **frame, unsigned int stride, unsigne
 }
 
 static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, bool returned,
-			       bool vga, unsigned int frame_number, bool scene)
+			       bool vga, unsigned int frame_number, bool scene, bool quiet)
 {
 	unsigned int unchanged = 0, out_of_range = 0, complete_rows = 0;
 	unsigned int width = vga ? BYT_FW_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH;
@@ -1869,9 +1902,10 @@ static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, b
 		}
 		complete_rows += complete;
 	}
-	pci_info(pm->graphics, "AtomISP %s output: %ux%u returned=%u complete_rows=%u unchanged=%u out-of-range=%u min=%u max=%u frame=%u\n",
-		 scene ? "scene" : "color-bar", width, height, returned, complete_rows, unchanged, out_of_range, minimum, maximum,
-		 frame_number);
+	if (!quiet || complete_rows != height)
+		pci_info(pm->graphics, "AtomISP %s output: %ux%u returned=%u complete_rows=%u unchanged=%u out-of-range=%u min=%u max=%u frame=%u\n",
+			 scene ? "scene" : "color-bar", width, height, returned, complete_rows, unchanged, out_of_range,
+			 minimum, maximum, frame_number);
 	for (unsigned int row = 0; !scene && frame_number == 1 && row < preview_height; row++) {
 		unsigned int source_row = (row & ~1U) * (height / preview_height) + (row & 1);
 
@@ -2052,13 +2086,13 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		kfree(pages);
 		return ret;
 	}
-	if (capture) {
+	if (capture && !capture->should_stop) {
 		if (!ret && trial.burst_completed == BYT_FW_COPY_BURST_FRAMES)
 			byt_fw_copy_scene(capture->pixels,
 					  trial.burst_frames[(trial.burst_completed - 1) % 2]);
 		else if (!ret)
 			ret = -ENODATA;
-	} else if (copy_scene && trial.burst_completed == BYT_FW_COPY_BURST_FRAMES) {
+	} else if (!capture && copy_scene && trial.burst_completed == BYT_FW_COPY_BURST_FRAMES) {
 		int export = byt_fw_export_scene(pm, trial.burst_frames[(trial.burst_completed - 1) % 2]);
 
 		if (!ret)
@@ -2075,7 +2109,7 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		}
 		if (trial.frame_returned || (trial.copy_frame && !intact)) {
 			int frame_result = byt_fw_report_frame(pm, &pages[descriptor_page + 1],
-							      trial.frame_returned, copy_vga, 1, false);
+							      trial.frame_returned, copy_vga, 1, false, false);
 
 			if (!ret)
 				ret = frame_result;
@@ -2093,7 +2127,7 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		for (unsigned int index = second_descriptor_page + 1; index < count; index++)
 			clflush_cache_range(page_address(pages[index]), PAGE_SIZE);
 		frame_result = byt_fw_report_frame(pm, &pages[second_descriptor_page + 1],
-						  trial.second_frame_returned, true, 2, false);
+						  trial.second_frame_returned, true, 2, false, false);
 		if (!ret)
 			ret = frame_result;
 	}
@@ -2190,8 +2224,14 @@ int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture)
 	struct atomisp_byt_pm *pm;
 	int ret = -ENODEV;
 
-	if (!capture || !capture->pixels || !capture->start_sensor || !capture->stop_sensor)
+	if (!capture || !capture->start_sensor || !capture->stop_sensor)
 		return -EINVAL;
+	if (capture->should_stop) {
+		if (!capture->get_frame || !capture->frame_ready)
+			return -EINVAL;
+	} else if (!capture->pixels) {
+		return -EINVAL;
+	}
 	mutex_lock(&owner_lock);
 	pm = owner;
 	if (!pm || !pm->child)

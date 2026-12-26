@@ -25,9 +25,13 @@ struct atomisp_vga_video {
 	spinlock_t buffers_lock;
 	struct list_head pending;
 	struct work_struct capture_work;
+	bool stopping;
 };
 
 static struct atomisp_vga_video vga;
+static bool continuous;
+module_param(continuous, bool, 0444);
+MODULE_PARM_DESC(continuous, "Enable supervised streaming for up to 20 seconds");
 
 static int vga_open(struct file *file)
 {
@@ -138,43 +142,77 @@ static void vga_buffer_queue(struct vb2_buffer *buffer)
 	spin_unlock(&video->buffers_lock);
 }
 
-static void vga_capture_work(struct work_struct *work)
+static bool vga_should_stop(void *context)
 {
-	struct atomisp_vga_video *video = container_of(work, struct atomisp_vga_video, capture_work);
+	struct atomisp_vga_video *video = context;
+
+	return READ_ONCE(video->stopping);
+}
+
+static void vga_get_frame(void *context, struct atomisp_vga_destination *frame)
+{
+	struct atomisp_vga_video *video = context;
 	struct atomisp_vga_buffer *buffer;
-	struct atomisp_vga_capture capture = {
-		.start_sensor = mt9m114_managed_start,
-		.stop_sensor = mt9m114_managed_stop,
-	};
-	int ret;
 
 	spin_lock(&video->buffers_lock);
 	buffer = list_first_entry_or_null(&video->pending, struct atomisp_vga_buffer, pending);
 	if (buffer)
 		list_del(&buffer->pending);
 	spin_unlock(&video->buffers_lock);
-	if (!buffer)
-		return;
-
-	capture.pixels = vb2_plane_vaddr(&buffer->video.vb2_buf, 0);
-	ret = atomisp_byt_pm_capture_vga(&capture);
-	if (ret) {
-		pr_err("atomisp-vga: capture failed (%d)\n", ret);
-		vb2_buffer_done(&buffer->video.vb2_buf, VB2_BUF_STATE_ERROR);
-		return;
+	if (buffer) {
+		frame->pixels = vb2_plane_vaddr(&buffer->video.vb2_buf, 0);
+		frame->cookie = buffer;
 	}
+}
+
+static void vga_frame_ready(void *context, void *cookie, unsigned int sequence, u64 timestamp)
+{
+	struct atomisp_vga_buffer *buffer = cookie;
+
 	buffer->video.field = V4L2_FIELD_NONE;
-	buffer->video.sequence = 0;
-	buffer->video.vb2_buf.timestamp = ktime_get_ns();
+	buffer->video.sequence = sequence;
+	buffer->video.vb2_buf.timestamp = timestamp;
 	vb2_set_plane_payload(&buffer->video.vb2_buf, 0, ATOMISP_VGA_BYTES);
 	vb2_buffer_done(&buffer->video.vb2_buf, VB2_BUF_STATE_DONE);
+}
+
+static void vga_capture_work(struct work_struct *work)
+{
+	struct atomisp_vga_video *video = container_of(work, struct atomisp_vga_video, capture_work);
+	struct atomisp_vga_destination frame = {};
+	struct atomisp_vga_capture capture = {
+		.context = video,
+		.start_sensor = mt9m114_managed_start,
+		.stop_sensor = mt9m114_managed_stop,
+	};
+	int ret;
+
+	if (continuous) {
+		capture.should_stop = vga_should_stop;
+		capture.get_frame = vga_get_frame;
+		capture.frame_ready = vga_frame_ready;
+	} else {
+		vga_get_frame(video, &frame);
+		capture.pixels = frame.pixels;
+	}
+	ret = atomisp_byt_pm_capture_vga(&capture);
+	if (ret) {
+		struct atomisp_vga_buffer *buffer = frame.cookie;
+
+		pr_err("atomisp-vga: capture failed (%d)\n", ret);
+		if (buffer)
+			vb2_buffer_done(&buffer->video.vb2_buf, VB2_BUF_STATE_ERROR);
+		vb2_queue_error(&video->queue);
+	} else if (frame.cookie) {
+		vga_frame_ready(video, frame.cookie, 0, ktime_get_ns());
+	}
 }
 
 static int vga_start_streaming(struct vb2_queue *queue, unsigned int count)
 {
 	struct atomisp_vga_video *video = vb2_get_drv_priv(queue);
 
-	/* The prototype returns one snapshot per stream-on request. */
+	WRITE_ONCE(video->stopping, false);
 	schedule_work(&video->capture_work);
 	return 0;
 }
@@ -185,6 +223,7 @@ static void vga_stop_streaming(struct vb2_queue *queue)
 	struct atomisp_vga_buffer *buffer, *next;
 	LIST_HEAD(pending);
 
+	WRITE_ONCE(video->stopping, true);
 	cancel_work_sync(&video->capture_work);
 	spin_lock(&video->buffers_lock);
 	list_splice_init(&video->pending, &pending);
@@ -258,5 +297,5 @@ static void __exit vga_exit(void)
 }
 module_exit(vga_exit);
 
-MODULE_DESCRIPTION("Supervised single-frame V4L2 endpoint for Bay Trail AtomISP");
+MODULE_DESCRIPTION("Supervised V4L2 endpoint for Bay Trail AtomISP");
 MODULE_LICENSE("GPL");

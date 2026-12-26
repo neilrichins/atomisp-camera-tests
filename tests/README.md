@@ -16,4 +16,4 @@ The [power-controller test](power/README.md) checks and optionally cycles an idl
 
 The [graphics ownership trial](ownership/README.md) verifies that the patched graphics driver can claim, release, and reclaim the camera processor's register window while the processor stays off.
 
-The [Video4Linux2 snapshot trial](v4l2/README.md) exposes the bounded capture path as a video device for standard Linux tools.
+The [Video4Linux2 capture trial](v4l2/README.md) exposes snapshots and supervised streaming through a video device for standard Linux tools.

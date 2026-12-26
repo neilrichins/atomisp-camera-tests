@@ -1,6 +1,6 @@
-# AtomISP Video4Linux2 snapshot trial
+# AtomISP Video4Linux2 capture trial
 
-This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers one 640 × 480 snapshot per stream start. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. Each row is 1,280 bytes, and each frame is 614,400 bytes.
+This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers one 640 × 480 snapshot per stream start by default, with an opt-in streaming mode for supervised trials. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. Each row is 1,280 bytes, and each frame is 614,400 bytes.
 
 ## Build
 
@@ -50,14 +50,31 @@ insmod ../sensor/mt9m114_id_test.ko reset_gpio=1 managed=1 scene=1 scene_manual=
 
 Check for `live-scene mode` in the sensor log. The output files contain the raw Bayer mosaic. To view them as color images, demosaic the `BA10` data and rotate the preview 180 degrees if needed for the sensor's mounting orientation. The capture device returns the sensor's native orientation.
 
+## Stream and reopen
+
+Use the same supervised boot and managed live sensor mode. Load the video module with `continuous=1`. Compile the stream checker from this directory. It compares successive frames in memory, checks their size and timestamps, reports sequence gaps, and explicitly stops the stream. It writes no images or video to disk. Point the camera at a changing scene and set `node` to the diagnostic device.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic check-stream.c -o /tmp/atomisp-check-stream
+insmod ./atomisp_vga_v4l2.ko continuous=1
+timeout 15s /tmp/atomisp-check-stream "$node" 10
+timeout 15s /tmp/atomisp-check-stream "$node" 10
+rmmod atomisp_vga_v4l2
+rmmod mt9m114_id_test
+```
+
+Check for two `STREAMOFF succeeded` reports and two `AtomISP streaming completed` lines with result `0`. Confirm firmware termination and sensor standby after both streams. The streaming trial has a 20-second limit per stream start and reports a queue error if the limit expires. When the application has no buffer queued, the driver discards the frame and leaves a gap in V4L2 sequence numbers.
+
 ## Architecture
 
 The video module uses the Linux videobuf2 memory-mapped queue. The [ownership backend](../ownership/byt_pm_backend.c) holds the hardware claim for the capture, validates the firmware's returned descriptors and pixel data, then copies the final frame into the queued V4L2 buffer. The [sensor driver](../sensor/mt9m114_id_test.c) starts the built-in pattern once the AtomISP receiver is ready and returns the sensor to standby during teardown. The ownership backend verifies firmware termination and register restoration before suspending the imaging unit.
 
-The module implements bounded raw Bayer capture. Applications that require continuous streaming or processed pixel formats need additional driver support.
+In streaming mode the backend validates and delivers frames as firmware returns the descriptors, keeping the camera on until the stop request or an error. It alternates two firmware buffers and copies complete frames into available userspace buffers. Stopping waits for firmware and sensor teardown before returning outstanding buffers to the queue. Applications that require processed pixel formats need additional driver support. [Linux videobuf2 documentation](https://docs.kernel.org/6.1/driver-api/media/v4l2-videobuf2.html)
 
 ## Result
 
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, two separate `v4l2-ctl` opens in one boot each returned one 614,400-byte frame. Both frames contained the same white, yellow, cyan, and green bars. They matched byte for byte, and all 307,200 samples in each frame were within the 10-bit range. The kernel reported 24 of 24 firmware buffers returned per capture, successful firmware termination after the stream-stop timeout, register restoration, and sensor standby. This trial used only the sensor's built-in test pattern.
 
 A separate live-scene trial on the same board and kernel returned two distinct 614,400-byte frames from two separate opens of `/dev/video0` in one boot. Both decoded images showed the scene clearly, and each raw frame contained 307,200 valid samples spanning the full 10-bit range. The kernel confirmed live-scene mode, a complete 24-frame firmware burst, successful firmware termination, and sensor standby for both opens.
+
+The supervised streaming trial used a changing live scene at 640 × 480. The first open delivered 421 frames over 10.012 seconds with a longest inter-frame gap of 29.7 milliseconds. The second delivered 423 frames over 10.010 seconds with a longest gap of 28.1 milliseconds. Every pair of adjacent frames differed and neither run reported a skipped sequence number. Both `STREAMOFF` calls succeeded, firmware termination and sensor standby were verified, and the original snapshot mode then returned a full frame in the same boot.

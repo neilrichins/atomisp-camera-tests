@@ -17,6 +17,21 @@ This repository contains an experimental Linux webcam driver and diagnostic tool
 
 The retail model and product number are matched against the tablet's firmware and the [Laptops Direct product listing](https://www.laptopsdirect.co.uk/hewlett-packard-a1-refurbished-hp-10-n053na-intel-atom-z3736f-1.33ghz-2gb-3-a1-m4s67ea-w8/version.asp).
 
+## Where to look for a used tablet
+
+**List published 26 December 2026.** Stock status reflects what the sellers' sites showed at publication and can change. The exact model is the **HP Pavilion x2 Detachable 10-n053na (`M4S67EA#ABU`)**. If buying to test this driver, ask the seller for the product number and system board ID from the firmware's System Information screen. The project verified capture on board `815D` in the configuration above. The related models below have no recorded driver test in this project.
+
+| Region | Reseller | Listing or stock status at publication |
+| --- | --- | --- |
+| United States | [PayMore](https://paymore.com/shop/category/laptops/) | Local used-electronics stores. No matching tablet stock confirmed. |
+| United States | [Newegg](https://www.newegg.com/hp-pavilion-touch-screen-intel-atom-z3736f-intel-hd-graphics-2gb-memory-64-gb-emmc-ssd/p/N82E16834264501) | Refurbished `10-n023dx` marked out of stock. |
+| United States | [Pawn America](https://www.pawnamerica.com/Product/Id/7546) | Used `10-k077nr` marked sold out. |
+| Canada | [PayMore Canada](https://paymore.ca/locations/) | Local used-electronics stores. No matching tablet stock confirmed. |
+| France | [Fnac](https://www.fnac.com/Tablette-PC-HP-Pavilion-x2-10-n208nf-10-1-Tactile/a8967523/w-4) | `10-n208nf` marked unavailable online and in stores. |
+| Australia | [Cash Converters](https://www.cashconverters.com.au/shop) | Second-hand stores and online shop. No matching tablet stock confirmed. |
+| New Zealand | [Cash Converters](https://www.cashconverters.co.nz/buy/) | Second-hand stores and online shop. No matching tablet stock confirmed. |
+| Japan | [Thanks Electronic](https://thanks-electronic.com/?pid=103595703) | Used `10-n000` series variant listed at ¥66,308 with a 30-day functional warranty. The shop confirms stock by email. |
+
 ## What works on Linux
 
 - **Snapshots.** Standard `v4l2-ctl` captured two real 640 × 480 frames on separate opens of `/dev/video0` in one boot. Sensor-generated color bars also passed.

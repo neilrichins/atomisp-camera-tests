@@ -4,6 +4,8 @@ We welcome hardware reports, repeat testing, documentation, driver changes, and 
 
 ## Test or report a device
 
+Start with the [board-testing guide](BOARD-TESTING.md) to choose the first step for your system.
+
 1. Check [existing issues](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/issues) for your retail model and system board. Add an independent result to a matching issue if one exists.
 2. Run the read-only diagnostic on your normal Linux boot. It needs no administrator privileges and prints only fixed labels and detection states.
 

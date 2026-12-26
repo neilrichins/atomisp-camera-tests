@@ -56,7 +56,7 @@ Run the diagnostic from the repository root.
 ./tests/check-camera.sh
 ```
 
-The read-only script requires no administrator privileges. It checks sensor enumeration, driver binding, and video device presence.
+The read-only script requires no administrator privileges. It checks sensor enumeration, driver binding, and video device presence. Use the [board-testing guide](BOARD-TESTING.md) to choose which driver to try and report your results.
 
 ## Install the driver
 
@@ -71,7 +71,7 @@ Follow the [supervised installation guide](INSTALL.md) to build the four modules
 
 ## Help support more Intel Atom devices
 
-The capture driver is currently restricted to board `815D`. Other Intel Atom tablets and laptops, including other Bay Trail systems, are welcome as candidates. Camera support depends on how the firmware exposes the imaging unit, the sensor model, and the board's power and camera wiring. Begin with the read-only diagnostic on the stock kernel.
+The capture driver is currently restricted to board `815D`. Other Intel Atom tablets and laptops, including other Bay Trail systems, are welcome as candidates. Begin with the [board-testing guide](BOARD-TESTING.md).
 
 - [Report hardware or a test result](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/issues/new?template=hardware-report.md) for a device you can identify or test. Reports from working cameras and from devices with no detected camera are both useful.
 - [Volunteer as a tester, contributor, or maintainer](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/issues/new?template=help-with-the-project.md). Tell us what hardware or areas you can help with. You can help review a change or reproduce a result before taking on ongoing maintenance.

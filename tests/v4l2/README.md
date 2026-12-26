@@ -94,6 +94,27 @@ ffmpeg -hide_banner -loglevel warning -f mjpeg -framerate 14 -i pipe:0 \
         -video_size 640x480 -framerate 14 -i pipe:0
 ```
 
+## Use a standard webcam app through a loopback device
+
+Start the supervised boot with the managed sensor driver and `atomisp_vga_v4l2.ko continuous=1` as above. Build the BA10 converter and have a `v4l2loopback` module built for the same kernel. Load one loopback device with the following options. Set `loopback_module` to the built module path.
+
+```bash
+sudo insmod "$loopback_module" devices=1 exclusive_caps=1 card_label='AtomISP-Webcam'
+v4l2-ctl --list-devices
+```
+
+Set `sensor` to the `AtomISP VGA diagnostic` device and `loopback` to `AtomISP-Webcam`. Start the bridge in one terminal. It converts 640 × 480 BA10 to packed YUYV in userspace and stops after 360 input frames. The camera capture itself requires root. Give the app's user access to the loopback using your distribution's normal video-device permissions.
+
+```bash
+sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16
+```
+
+While the bridge runs, open the loopback in FFplay from another terminal. With `exclusive_caps=1`, the loopback advertises capture support after the bridge starts writing. Close FFplay and wait for the bridge to exit before unloading the loopback and camera modules. [v4l2loopback options](https://sources.debian.org/src/v4l2loopback/0.12.7-2/README.md) · [FFplay Video4Linux2 input](https://ffmpeg.org/ffplay-all.html#video4linux2_002c-v4l2)
+
+```bash
+ffplay -an -f video4linux2 -input_format yuyv422 -video_size 640x480 "$loopback"
+```
+
 ## Architecture
 
 The video module uses the Linux videobuf2 memory-mapped queue. The [ownership backend](../ownership/byt_pm_backend.c) holds the hardware claim for the capture, validates the firmware's returned descriptors and pixel data, then copies the final frame into the queued V4L2 buffer. The [sensor driver](../sensor/mt9m114_id_test.c) starts the built-in pattern once the AtomISP receiver is ready and returns the sensor to standby during teardown. The ownership backend verifies firmware termination and register restoration before suspending the imaging unit.
@@ -109,3 +130,5 @@ A separate live-scene trial on the same board and kernel returned two distinct 6
 The supervised streaming trial used a changing live scene at 640 × 480. The first open delivered 421 frames over 10.012 seconds with a longest inter-frame gap of 29.7 milliseconds. The second delivered 423 frames over 10.010 seconds with a longest gap of 28.1 milliseconds. Every pair of adjacent frames differed and neither run reported a skipped sequence number. Both `STREAMOFF` calls succeeded, firmware termination and sensor standby were verified, and the original snapshot mode then returned a full frame in the same boot.
 
 The remote preview trial supplied 60 frames at 640 × 480 to FFplay in each mode. FFplay reported zero playback drops for the color bars and one for the live scene. The window showed the four expected sensor bars and visible motion in the live scene. The live image had a green cast with the uncalibrated color conversion. Raw transport stalled over the test connection, and the Motion JPEG pipeline completed both runs. The kernel confirmed firmware termination and sensor standby after both streams.
+
+A separate local webcam test used Debian's `v4l2loopback` 0.12.7 module. On the HP itself, FFplay opened `/dev/video1` as an ordinary user and displayed the color bars and a moving live scene at 640 × 480 in `YUYV`. FFmpeg independently read 25 frames from the device in each mode. All 25 color-bar checksums matched, and all 25 live-scene checksums differed. Firmware termination and sensor standby were verified after both captures. Cheese reported `No device found` in the headless test session with both settings of `exclusive_caps`. Cheese and browser compatibility remain open.

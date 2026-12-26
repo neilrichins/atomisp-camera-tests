@@ -96,10 +96,10 @@ ffmpeg -hide_banner -loglevel warning -f mjpeg -framerate 14 -i pipe:0 \
 
 ## Use a standard webcam app through a loopback device
 
-Start the supervised boot with the managed sensor driver and `atomisp_vga_v4l2.ko continuous=1` as above. Build the BA10 converter and have a `v4l2loopback` module built for the same kernel. Load one loopback device with the following options. Set `loopback_module` to the built module path.
+Start the supervised boot with the managed sensor driver and `atomisp_vga_v4l2.ko continuous=1` as above. Build the BA10 converter and obtain `v4l2loopback` 0.13.2 for the same kernel. Set `loopback_module` to the built module path and load a dedicated virtual device. [Debian Bookworm backports source](https://packages.debian.org/bookworm-backports/source/v4l2loopback)
 
 ```bash
-sudo insmod "$loopback_module" devices=1 exclusive_caps=1 card_label='AtomISP-Webcam'
+sudo insmod "$loopback_module" devices=1 exclusive_caps=1 max_buffers=4 card_label='AtomISP-Webcam'
 v4l2-ctl --list-devices
 ```
 
@@ -109,17 +109,19 @@ Set `sensor` to the `AtomISP VGA diagnostic` device and `loopback` to `AtomISP-W
 sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16 720
 ```
 
-While the bridge runs, open the loopback in Cheese or FFplay from another terminal. With `exclusive_caps=1`, the loopback advertises capture support after the bridge starts writing. Close the app and wait for the bridge to exit before unloading the loopback and camera modules. [v4l2loopback options](https://sources.debian.org/src/v4l2loopback/0.12.7-2/README.md) · [Cheese device selection](https://manpages.debian.org/bookworm/cheese/cheese.1.en.html) · [FFplay Video4Linux2 input](https://ffmpeg.org/ffplay-all.html#video4linux2_002c-v4l2)
+With `exclusive_caps=1`, the loopback advertises capture support after the bridge starts writing. Once it reports `YUYV` in the capture format, set its advertised rate to match the bridge's nominal 14 frames per second. Use FFplay for repeated previews. [v4l2loopback options](https://github.com/v4l2loopback/v4l2loopback/blob/v0.13.2/README.md) · [FFplay Video4Linux2 input](https://ffmpeg.org/ffmpeg-devices.html#video4linux2_002c-v4l2)
 
 ```bash
-cheese --device="$loopback"
-# FFplay can also open the same device.
-ffplay -an -f video4linux2 -input_format yuyv422 -video_size 640x480 "$loopback"
+v4l2-ctl -d "$loopback" --get-fmt-video
+sudo v4l2-ctl -d "$loopback" --set-parm=14
+ffplay -an -f video4linux2 -input_format yuyv422 -video_size 640x480 -framerate 14 "$loopback"
 ```
 
-For a longer supervised live preview, load the video module with `continuous=1 stream_seconds=90` and pass `3480` as the bridge's frame count. On the tested camera, that count allows time for Cheese to start and then receive at least a minute of live frames. Keep the one-time boot, watchdog, and stock fallback in place.
+Close the app and let the bridge finish before restarting the preview or unloading the modules. Set the frame rate again after starting each bridge run. Cheese can also open the loopback with `cheese --device="$loopback"`, but its preview can stall after the first frame. [Cheese device selection](https://manpages.debian.org/bookworm/cheese/cheese.1.en.html)
 
-For repeated runs with the dedicated Debian `v4l2loopback` 0.12.7 device, close Cheese and let the bridge finish, then unload and reload only `v4l2loopback` with the options above. Recheck the virtual device number before starting the bridge again. With this module version and the FFmpeg writer, exclusive mode can leave the virtual device without output capability after both clients close. The AtomISP driver and sensor modules can stay loaded throughout the sequence.
+For a longer supervised live preview, load the video module with `continuous=1 stream_seconds=90` and pass `3480` as the bridge's frame count. Keep the one-time boot, watchdog, and stock fallback in place.
+
+With the older Debian `v4l2loopback` 0.12.7 module and the FFmpeg writer, exclusive mode can leave the virtual device without output capability after both clients close. If that happens, unload and reload the dedicated `v4l2loopback` module and recheck its device number. The AtomISP driver and sensor modules can stay loaded.
 
 ## Architecture
 
@@ -147,4 +149,20 @@ A separate live repeat verified that Cheese's preview kept refreshing. Cheese st
 
 With `stream_seconds=90`, Cheese received 1,079 complete 640 × 480 frames over 76.13 seconds at about 14 frames per second. After startup, the reported frame sequence had no gaps and the longest interval between delivered frames was 101.7 milliseconds. Rendered preview samples taken about 20 seconds apart showed scene changes.
 
-The physical camera then stopped and restarted three times in the same boot with its modules still loaded. Only the dedicated virtual webcam device was recreated between runs. Cheese received 196 and 197 complete frames over about 13.8 seconds on the first two reopens. On the third, Cheese opened the virtual device and dequeued one frame before its preview stalled. The imaging unit still completed 721 frames over 16.94 seconds during that run. Firmware termination and sensor standby were verified after all four runs. Repeated Cheese reopen remains intermittent.
+The physical camera then stopped and restarted three times in the same boot with its modules still loaded. Only the dedicated virtual webcam device was recreated between runs. Cheese received 196 and 197 complete frames over about 13.8 seconds on the first two reopens. On the third, Cheese opened the virtual device and dequeued one frame before its preview stalled. The imaging unit still completed 721 frames over 16.94 seconds during that run. Firmware termination and sensor standby were verified after all four runs.
+
+## Reopening the virtual webcam with v4l2loopback 0.13.2
+
+On the HP's stock kernel, a synthetic FFmpeg feed reproduced the one-frame Cheese stall with the 0.13.2 defaults. With four loopback buffers and a 14 frames per second rate, the first Cheese preview received 132 complete frames and the second stalled after one frame. These tests used an isolated X11 virtual display and left the physical camera idle with its driver modules unloaded.
+
+With the same loopback settings, FFplay received 184 to 203 distinct synthetic frames in each of four runs at about 14 frames per second. The FFmpeg producer and FFplay both closed and reopened the same device between runs. The device returned to output mode after each run and the module stayed loaded.
+
+On HP board `815D` with kernel `6.1.0-59-amd64`, FFplay then received 234, 251, 249 and 251 complete 640 × 480 frames from the live camera over four runs in the same supervised boot. The previews lasted 16.58 to 17.71 seconds at about 14 frames per second, with no interval between delivered frames longer than 154 milliseconds. All camera and loopback modules stayed loaded between runs. Firmware termination and sensor standby were verified after each run. These results cover FFplay on the isolated X11 display. Cheese reopen remains intermittent.
+
+To reproduce the virtual-device test without AtomISP hardware, arrange access to the dedicated loopback as above and replace the bridge command with this 15-second synthetic feed. Start the viewer while the feed is active, then close it and repeat with the same device.
+
+```bash
+ffmpeg -hide_banner -loglevel error -nostdin -re \
+    -f lavfi -i 'testsrc2=size=640x480:rate=14' -t 15 \
+    -vf format=yuyv422 -c:v rawvideo -threads 1 -f v4l2 "$loopback"
+```

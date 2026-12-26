@@ -66,6 +66,14 @@ Deferring validation and delivery to userspace until after firmware shutdown gav
 
 A repeat queued both descriptors before the pipeline and sensor started. The packet counts and eight-row cutoff matched the deferred-validation trial. Firmware termination and sensor standby were verified after both captures. Continuous capture remains available at 640 × 480.
 
+Increasing the configured sensor frame length from 775 to 1,550 and 3,100 lines left the measured interval between matching frame-end notifications at roughly 34–36 milliseconds. All four runs retained the eight-row cutoff. The setting changed, but the timing test requires a measured change in cadence.
+
+Read-only snapshots at each frame-end notification showed where the counters diverged. At the second pair of notifications, the receiver reached 1,472 long packets while acquisition stayed at 736, with its last command and acknowledgement both at `0x00002000`. After shutdown, the last nonzero byte in the first serial input buffer was at position 1,188,099 and in the second at position 13,059, counted from byte one.
+
+A separate sweep set the sensor's minimum and maximum frame-rate controls along with the configured frame length. The 30 and 15 frames-per-second settings reproduced the cutoff. One run at the 7.5 frames-per-second setting returned both descriptors and two matching 720p color-bar frames. The returned frames were 32.9 milliseconds apart. The last nonzero byte was at position 1,188,099 in both serial input buffers. [Linux sensor frame-rate controls](https://code.googlesource.com/linux/torvalds/linux/+/8abc1c8badc11c859bb4ba43211611347e59c55c/drivers/media/i2c/mt9m114.c#949)
+
+Three repeats at the 7.5 frames-per-second setting reproduced the stall. The sensor read back the requested limits each time, while matching frame-end notifications landed 26.6–32.2 milliseconds apart. The tests did not establish a slower output cadence. In all three repeats, only the first descriptor returned and the second output still contained eight complete rows. Firmware termination and sensor standby were verified after every repeat.
+
 ## Capture a live scene
 
 For a lit scene, load the sensor in managed mode with its verified manual exposure. Use this command in place of the sensor `insmod` in the capture procedure above, then repeat the same two independent captures.

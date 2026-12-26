@@ -299,6 +299,32 @@ On HP board `815D` with Debian kernel `6.1.0-59-amd64`, FFplay ran as an ordinar
 
 Processor utilization covers capture, conversion, loopback, and preview together across all cores. All three runs verified firmware termination, memory mapping restoration, and sensor standby. The 1280 × 960 application test used FFplay. No live frames were saved.
 
+#### 1280 × 960 at 10 frames per second
+
+Append `10` to select every third sensor frame before color conversion. Without the rate argument, the 1280 × 960 bridge uses the 15-frame-per-second setting above. Set the loopback and viewer to the same rate as the bridge.
+
+```bash
+sudo bash ./feed-webcam.sh "$sensor" "$loopback" /tmp/atomisp-ba10-to-grbg16 540 1280x960 10
+```
+
+```bash
+v4l2-ctl -d "$loopback" --get-fmt-video
+sudo v4l2-ctl -d "$loopback" --set-parm=10
+ffplay -an -f video4linux2 -input_format yuyv422 -video_size 1280x960 -framerate 10 "$loopback"
+```
+
+For the one-minute preview trial, use `stream_seconds=85` and pass `1920` as the input frame count. This leaves time for FFplay to open the loopback before the measured interval.
+
+On the same HP and Debian kernel, FFplay ran with software rendering for three consecutive trials in one supervised boot. The camera switched to 1280 × 720 between the two 1280 × 960 opens.
+
+| Preview run | Frames over measured duration | Measured rate | Longest frame interval | Aggregate processor utilization |
+| --- | ---: | ---: | ---: | ---: |
+| 1280 × 960 at 10 fps, first open | 619 over 62.572 s | 9.88 frames/s | 199 ms | 71.1% |
+| 1280 × 720 control | 907 over 62.988 s | 14.38 frames/s | 123 ms | 71.5% |
+| 1280 × 960 at 10 fps, reopened | 624 over 63.113 s | 9.87 frames/s | 205 ms | 71.8% |
+
+The 10-frame-per-second mode used about the same processor capacity as the 720p control. The earlier 1280 × 960 preview at the nominal 15-frame-per-second setting used 79.9–82.5% in shorter runs. Every measured frame in the new trial had a distinct checksum, and all three runs verified firmware termination, memory mapping restoration, and sensor standby.
+
 ### 720p preview processor profile
 
 The same HP and kernel ran three 720p previews in one supervised boot. Each run used the same frame-selection rate, YUYV loopback, and FFplay with software rendering on an isolated X11 display. Processor time is summed across cores, so it can exceed elapsed time. The rotated trial reversed the Bayer sample order before demosaicing and selected the corresponding GBRG input phase. The conventional path rotated the demosaiced image. The two paths produced byte-identical YUYV output on the synthetic color-bar reference. [FFmpeg Bayer pixel formats](https://ffmpeg.org/doxygen/trunk/pixfmt_8h_source.html)

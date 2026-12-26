@@ -94,6 +94,24 @@ ffmpeg -hide_banner -loglevel warning -f mjpeg -framerate 14 -i pipe:0 \
         -video_size 640x480 -framerate 14 -i pipe:0
 ```
 
+### Measure and correct white balance
+
+Capture a matte neutral target under the lighting you want to use, with the sensor in [manual exposure mode](../sensor/README.md). Select a well-lit rectangle inside the target and use even coordinates and dimensions. Measure the rectangle in the raw sensor orientation before the preview's 180-degree rotation. The following example samples a rectangle in a capture containing one or more complete frames.
+
+```bash
+node ./measure-ba10-patch.mjs "$capture" 320 190 70 84
+```
+
+Check the 99th percentiles and clipped-sample counts. Choose a lower exposure if the patch is near the 10-bit maximum of 1,023. Average the two green means, then divide that green average by the red and blue means to calculate their gains. Set the green gain to one. The converter applies the gains to the Bayer samples before demosaicing and clamps values at the 16-bit limit. Check a fresh capture for neutrality and clipping after applying the gains.
+
+To try the correction in the live preview, replace the converter command in the pipeline above with the following. Substitute the gains measured under your own lighting.
+
+```bash
+/tmp/atomisp-ba10-to-grbg16 --gains 1.3568 1.0 1.4137 3
+```
+
+On HP board `815D`, with the ceiling light-emitting diodes (LEDs) on, the gains above came from a white-paper patch at 350 exposure lines. On two separate captures at 200 and 350 lines, the patch's red and blue means were within 0.12% of the average green level after correction. The sampled patch did not clip. The result is a white-balance measurement for that target and lighting.
+
 ## Use a standard webcam app through a loopback device
 
 Start the supervised boot with the managed sensor driver and `atomisp_vga_v4l2.ko continuous=1` as above. Build the BA10 converter and obtain `v4l2loopback` 0.13.2 for the same kernel. Set `loopback_module` to the built module path and load a dedicated virtual device. [Debian Bookworm backports source](https://packages.debian.org/bookworm-backports/source/v4l2loopback)

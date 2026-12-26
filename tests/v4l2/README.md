@@ -4,6 +4,8 @@ This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `
 
 ## Build
 
+For setup from a stock Debian boot, follow the [supervised installation guide](../../INSTALL.md).
+
 Prepare the [graphics ownership and raw-copy trial](../ownership/README.md#buffered-640--480-color-bar-capture) and build its patched graphics and AtomISP ownership modules. Set `KERNEL_HEADERS` to the prepared kernel build directory and `I915_BUILD` to the graphics module build directory containing `Module.symvers`. Build the sensor and video modules from this directory using the same compiler and kernel headers as the ownership module.
 
 ```sh

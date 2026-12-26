@@ -1,4 +1,4 @@
-# Intel AtomISP Linux camera driver and tests
+# Intel AtomISP Linux webcam driver and diagnostics
 
 This repository contains an experimental Linux webcam driver and diagnostic tools for the Intel Atom Image Signal Processor (AtomISP). The current driver exposes a Video4Linux2 (V4L2) device on the **HP Pavilion x2 Detachable 10-n053na**, a Bay Trail tablet with a built-in MT9M114 camera. We have verified real snapshots and short live streams on this model and welcome testers and maintainers who want to help bring up cameras on other Intel Atom devices.
 
@@ -29,6 +29,13 @@ See the [capture procedure and hardware results](tests/v4l2/README.md#result).
 
 ## Get started
 
+Clone the repository and enter its checkout.
+
+```sh
+git clone https://github.com/neilrichins/intel-atomisp-linux-webcam-driver.git
+cd intel-atomisp-linux-webcam-driver
+```
+
 On Linux, compare the product number and board name before attempting the driver trial.
 
 ```sh
@@ -41,7 +48,11 @@ Run the diagnostic from the repository root.
 ./tests/check-camera.sh
 ```
 
-The read-only script requires no administrator privileges. It checks sensor enumeration, driver binding, and video device presence. Use the [build and supervised capture instructions](tests/v4l2/README.md) to verify actual frames. They describe the temporary test boot and fallback to the stock system.
+The read-only script requires no administrator privileges. It checks sensor enumeration, driver binding, and video device presence.
+
+## Install the driver
+
+Follow the [supervised installation guide](INSTALL.md) to build the four modules, prepare the one-time test boot, capture a first frame, and return to stock Debian. Once installed for the test boot, use the [capture and preview guide](tests/v4l2/README.md) for live scenes and webcam applications.
 
 ## Driver and test layout
 
@@ -54,8 +65,8 @@ The read-only script requires no administrator privileges. It checks sensor enum
 
 The capture driver is currently restricted to board `815D`. Other Intel Atom tablets and laptops, including other Bay Trail systems, are welcome as candidates. Camera support depends on how the firmware exposes the imaging unit, the sensor model, and the board's power and camera wiring. Begin with the read-only diagnostic on the stock kernel.
 
-- [Report hardware or a test result](https://github.com/neilrichins/atomisp-camera-tests/issues/new?template=hardware-report.md) for a device you can identify or test. Reports from working cameras and from devices with no detected camera are both useful.
-- [Volunteer as a tester, contributor, or maintainer](https://github.com/neilrichins/atomisp-camera-tests/issues/new?template=help-with-the-project.md). Tell us what hardware or areas you can help with. You can help review a change or reproduce a result before taking on ongoing maintenance.
+- [Report hardware or a test result](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/issues/new?template=hardware-report.md) for a device you can identify or test. Reports from working cameras and from devices with no detected camera are both useful.
+- [Volunteer as a tester, contributor, or maintainer](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/issues/new?template=help-with-the-project.md). Tell us what hardware or areas you can help with. You can help review a change or reproduce a result before taking on ongoing maintenance.
 
 See the [contribution guide](CONTRIBUTING.md) for the diagnostic, test reporting, and pull request process.
 

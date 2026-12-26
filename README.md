@@ -36,7 +36,8 @@ The retail model and product number are matched against the tablet's firmware an
 
 - **Snapshots.** Standard `v4l2-ctl` captured two real 640 × 480 frames on separate opens of `/dev/video0` in one boot. Sensor-generated color bars also passed.
 - **Live streaming.** Two supervised 10-second streams delivered 421 and 423 frames at roughly 42 frames per second with no gaps in the reported frame sequence. Both streams stopped cleanly, and the camera reopened without rebooting.
-- **Current scope.** The experimental driver outputs raw 10-bit Bayer (`BA10`). Streaming is opt-in and limited to 20 seconds per run. Standard camera-app preview and normal-boot installation remain unverified. Other Pavilion x2 models and board revisions have no recorded capture result in this repository.
+- **Live preview.** FFplay displayed sensor color bars and a moving live scene after userspace conversion to packed 4:2:2 color (`yuyv422`). See the [preview procedure](tests/v4l2/README.md#live-color-preview-with-ffplay).
+- **Current scope.** The experimental driver outputs raw 10-bit Bayer (`BA10`). Streaming is opt-in and limited to 20 seconds per run. Direct capture by standard webcam apps and normal-boot installation remain unverified. Other Pavilion x2 models and board revisions have no recorded capture result in this repository.
 
 See the [capture procedure and hardware results](tests/v4l2/README.md#result).
 

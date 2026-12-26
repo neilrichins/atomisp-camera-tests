@@ -65,6 +65,35 @@ rmmod mt9m114_id_test
 
 Check for two `STREAMOFF succeeded` reports and two `AtomISP streaming completed` lines with result `0`. Confirm firmware termination and sensor standby after both streams. The streaming trial has a 20-second limit per stream start and reports a queue error if the limit expires. When the application has no buffer queued, the driver discards the frame and leaves a gap in V4L2 sequence numbers.
 
+## Live color preview with FFplay
+
+Use the supervised streaming setup above. Choose the sensor's built-in color bars to check color conversion or its managed live-scene mode to view the camera. Set `node` to the diagnostic device and run the pipeline from this directory in a Bash shell with access to a graphical display. Capture requires root privileges. FFmpeg and FFplay can run as your desktop user.
+
+```bash
+cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic ba10-to-grbg16.c -o /tmp/atomisp-ba10-to-grbg16
+sudo -v
+set -o pipefail
+sudo v4l2-ctl --device "$node" --stream-mmap=4 --stream-poll \
+    --stream-count=180 --stream-to=- |
+    /tmp/atomisp-ba10-to-grbg16 3 |
+    ffmpeg -hide_banner -loglevel warning -f rawvideo -pixel_format bayer_grbg16le \
+        -video_size 640x480 -framerate 14 -i pipe:0 \
+        -vf format=rgb24,hflip,vflip,format=yuyv422 -c:v rawvideo -threads 1 -f rawvideo pipe:1 |
+    ffplay -hide_banner -autoexit -an -f rawvideo -pixel_format yuyv422 \
+        -video_size 640x480 -framerate 14 -i pipe:0
+```
+
+The helper expands each 10-bit sample to the full 16-bit range and forwards every third frame. That sets the preview near 14 frames per second on the tested hardware. FFmpeg demosaics the Bayer data, rotates the image by 180 degrees for this tablet's mounting orientation, then outputs packed 4:2:2 color (`yuyv422`) to FFplay. The pipe gives FFplay a fixed playback rate. It does not carry the camera's timestamps or expose another webcam device. [Linux Bayer sample layout](https://www.kernel.org/doc/html/v6.1/userspace-api/media/v4l/pixfmt-srggb10.html) · [FFmpeg raw video format](https://ffmpeg.org/ffmpeg-formats.html#rawvideo)
+
+For a remote preview over Secure Shell (SSH), run capture and the helper on the tablet. In the first FFmpeg command, replace `format=yuyv422` at the end of the filter chain with `format=yuvj420p` and replace the output options with `-c:v mjpeg -threads 1 -q:v 5 -f mjpeg pipe:1`. Send only that Motion JPEG stream through standard output over SSH. Feed it to FFplay on the display machine with this decoder pipeline.
+
+```bash
+ffmpeg -hide_banner -loglevel warning -f mjpeg -framerate 14 -i pipe:0 \
+    -vf format=yuyv422 -c:v rawvideo -threads 1 -f rawvideo pipe:1 |
+    ffplay -hide_banner -autoexit -an -f rawvideo -pixel_format yuyv422 \
+        -video_size 640x480 -framerate 14 -i pipe:0
+```
+
 ## Architecture
 
 The video module uses the Linux videobuf2 memory-mapped queue. The [ownership backend](../ownership/byt_pm_backend.c) holds the hardware claim for the capture, validates the firmware's returned descriptors and pixel data, then copies the final frame into the queued V4L2 buffer. The [sensor driver](../sensor/mt9m114_id_test.c) starts the built-in pattern once the AtomISP receiver is ready and returns the sensor to standby during teardown. The ownership backend verifies firmware termination and register restoration before suspending the imaging unit.
@@ -78,3 +107,5 @@ On HP board `815D` with Debian kernel `6.1.0-59-amd64`, two separate `v4l2-ctl` 
 A separate live-scene trial on the same board and kernel returned two distinct 614,400-byte frames from two separate opens of `/dev/video0` in one boot. Both decoded images showed the scene clearly, and each raw frame contained 307,200 valid samples spanning the full 10-bit range. The kernel confirmed live-scene mode, a complete 24-frame firmware burst, successful firmware termination, and sensor standby for both opens.
 
 The supervised streaming trial used a changing live scene at 640 × 480. The first open delivered 421 frames over 10.012 seconds with a longest inter-frame gap of 29.7 milliseconds. The second delivered 423 frames over 10.010 seconds with a longest gap of 28.1 milliseconds. Every pair of adjacent frames differed and neither run reported a skipped sequence number. Both `STREAMOFF` calls succeeded, firmware termination and sensor standby were verified, and the original snapshot mode then returned a full frame in the same boot.
+
+The remote preview trial supplied 60 frames at 640 × 480 to FFplay in each mode. FFplay reported zero playback drops for the color bars and one for the live scene. The window showed the four expected sensor bars and visible motion in the live scene. The live image had a green cast with the uncalibrated color conversion. Raw transport stalled over the test connection, and the Motion JPEG pipeline completed both runs. The kernel confirmed firmware termination and sensor standby after both streams.

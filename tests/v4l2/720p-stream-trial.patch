@@ -1,0 +1,439 @@
+--- a/tests/ownership/byt_pm_backend.c
++++ b/tests/ownership/byt_pm_backend.c
+@@ -558,7 +558,7 @@
+ 	u32 second_descriptor;
+ };
+
+-static struct byt_fw_copy_layout byt_copy_layout(bool vga, bool hd)
++static struct byt_fw_copy_layout byt_copy_layout(bool vga, bool hd, bool hd_stream)
+ {
+ 	struct byt_fw_copy_layout layout = {
+ 		.width = vga ? ATOMISP_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH,
+@@ -576,6 +576,12 @@
+ 	layout.frame_pages = DIV_ROUND_UP(layout.height * layout.stride, SZ_4K);
+ 	layout.input = BYT_FW_OUTPUT_FRAME_ADDRESS + layout.frame_pages * SZ_4K;
+ 	layout.second_descriptor = layout.input + BYT_FW_COPY_INPUT_COUNT * layout.input_pages * SZ_4K;
++	if (hd_stream) {
++		/* Keep the output pair below one leaf boundary and the receiver pair above it. */
++		layout.second_descriptor = layout.input;
++		layout.input = ALIGN(layout.second_descriptor + (1 + layout.frame_pages) * SZ_4K,
++				     BYT_MMU_ENTRIES * SZ_4K);
++	}
+ 	return layout;
+ }
+
+@@ -668,7 +674,7 @@
+ };
+
+ static int byt_fw_enqueue(void __iomem *desc, void __iomem *elements, u8 capacity,
+-			  u32 value, struct byt_fw_ring_state *ring)
++			  u32 value, struct byt_fw_ring_state *ring, bool allow_pending_output)
+ {
+ 	u8 size = readb(desc);
+ 	u8 start = readb(desc + 2);
+@@ -676,7 +682,8 @@
+ 	void __iomem *entry;
+
+ 	/* Firmware initializes the descriptor. Only the producer end is host-owned. */
+-	if (size != capacity || start != end || end >= size)
++	if (size != capacity || start >= size || end >= size ||
++	    (start != end && !(allow_pending_output && (start + 1) % size == end)))
+ 		return -EPROTO;
+ 	ring->old_index = end;
+ 	ring->new_index = (end + 1) % size;
+@@ -715,7 +722,7 @@
+ 	int ret;
+
+ 	ret = byt_fw_enqueue(dmem + BYT_FW_PSYS_DESC, dmem + BYT_FW_PSYS_ELEMENTS,
+-			     BYT_FW_PSYS_QUEUE_SIZE, event, events);
++			     BYT_FW_PSYS_QUEUE_SIZE, event, events, false);
+ 	if (ret)
+ 		return ret;
+ 	ret = readb_poll_timeout(dmem + BYT_FW_PSYS_DESC + 2, consumed,
+@@ -753,6 +760,12 @@
+ 		 readb(dmem + BYT_FW_OUTPUT_DESC + 2), readb(dmem + BYT_FW_OUTPUT_DESC + 3),
+ 		 readb(dmem + BYT_FW_RETURN_OUTPUT_DESC + 2),
+ 		 readb(dmem + BYT_FW_RETURN_OUTPUT_DESC + 3));
++	if (trial->capture && trial->capture->hd && trial->capture->should_stop)
++		pci_info(trial->pm->graphics,
++			 "AtomISP acquisition state %s: command=%#010x/%#010x ack=%#010x/%#010x fsm=%#010x capture_fsm=%#010x controller_acquisition_fsm=%#010x\n",
++			 point, readl(rx + 0x4018), readl(rx + 0x401c),
++			 readl(rx + 0x4020), readl(rx + 0x4024),
++			 readl(rx + 0x4028), readl(rx + 0x203c), readl(rx + 0x9054));
+ }
+
+ static int byt_fw_report_frame(struct atomisp_byt_pm *pm, struct page **frame, bool returned,
+@@ -778,7 +791,9 @@
+ 	struct atomisp_byt_pm *pm = trial->pm;
+ 	struct byt_fw_ring_state *events = &handoff->events;
+ 	const bool streaming = trial->capture && trial->capture->should_stop;
+-	unsigned int target = trial->copy_burst ? BYT_FW_COPY_BURST_FRAMES : (trial->copy_pair ? 2 : 1);
++	const bool hd_streaming = streaming && trial->capture->hd;
++	unsigned int target = trial->copy_burst ? BYT_FW_COPY_BURST_FRAMES :
++							       (trial->copy_pair ? 2 : 1);
+ 	unsigned int timeout_ms = trial->copy_burst ? BYT_FW_COPY_BURST_MS : BYT_FW_COPY_FRAME_MS;
+ 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+ 	unsigned long next_snapshot = jiffies;
+@@ -862,12 +877,12 @@
+ 				last_done = ktime_get_ns();
+ 				if (!completed)
+ 					first_done = last_done;
+-				if (streaming || completed + 1 < target) {
++				if (!hd_streaming && (streaming || completed + 1 < target)) {
+ 					u32 next = descriptors[(slot + 1) % ARRAY_SIZE(descriptors)];
+
+ 					ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC,
+ 							     dmem + BYT_FW_OUTPUT_ELEMENTS,
+-							     BYT_FW_OUTPUT_QUEUE_SIZE, next, &handoff->output);
++							     BYT_FW_OUTPUT_QUEUE_SIZE, next, &handoff->output, false);
+ 					if (!ret)
+ 						ret = byt_fw_notify(dmem, events, BYT_FW_OUTPUT_EVENT);
+ 					if (ret)
+@@ -904,6 +919,16 @@
+ 						memset(buffer, 0, PAGE_SIZE);
+ 						put_unaligned_le32(address, buffer);
+ 						clflush_cache_range(buffer, PAGE_SIZE);
++						if (hd_streaming) {
++							ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC,
++									     dmem + BYT_FW_OUTPUT_ELEMENTS,
++									     BYT_FW_OUTPUT_QUEUE_SIZE, descriptors[slot],
++									     &handoff->output, true);
++							if (!ret)
++								ret = byt_fw_notify(dmem, events, BYT_FW_OUTPUT_EVENT);
++							if (ret)
++								break;
++						}
+ 					}
+ 				}
+ 				trial->burst_completed = ++completed;
+@@ -1012,7 +1037,7 @@
+ 	if (output_queue) {
+ 		ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC, dmem + BYT_FW_OUTPUT_ELEMENTS,
+ 				     BYT_FW_OUTPUT_QUEUE_SIZE, BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS,
+-				     &state->output);
++				     &state->output, false);
+ 		if (ret) {
+ 			pci_err(pm->graphics, "AtomISP output descriptor enqueue failed: %d\n", ret);
+ 			return ret;
+@@ -1031,6 +1056,19 @@
+ 	else
+ 		pci_info(pm->graphics, "AtomISP firmware consumed the port 1 MIPI buffer-ready event (queue %u -> %u)\n",
+ 			 state->events.old_index, state->events.new_index);
++	if (trial->capture && trial->capture->hd && trial->capture->should_stop) {
++		/* Preload the second output into the fresh ring before the pipeline starts. */
++		ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC, dmem + BYT_FW_OUTPUT_ELEMENTS,
++				     BYT_FW_OUTPUT_QUEUE_SIZE, trial->layout.second_descriptor,
++				     &state->output, true);
++		if (!ret)
++			ret = byt_fw_notify(dmem, &state->events, BYT_FW_OUTPUT_EVENT);
++		if (ret) {
++			pci_err(pm->graphics, "AtomISP second output preload failed: %d\n", ret);
++			return ret;
++		}
++		byt_fw_trace_copy(trial, dmem, "before-pipeline-start");
++	}
+ 	return trial->copy_idle ? byt_fw_test_copy(trial, dmem, state) : 0;
+ }
+
+@@ -2034,7 +2072,8 @@
+ 		.copy_burst = copy_burst,
+ 		.copy_scene = copy_scene,
+ 		.capture = capture,
+-		.layout = byt_copy_layout(copy_vga, capture && capture->hd),
++		.layout = byt_copy_layout(copy_vga, capture && capture->hd,
++					  capture && capture->hd && capture->should_stop),
+ 	};
+ 	const struct byt_fw_copy_layout *layout = &trial.layout;
+ 	struct page **pages, **data;
+@@ -2188,12 +2227,7 @@
+ 		if (!ret)
+ 			ret = frame_result;
+ 	}
+-	if (!ret && capture && capture->hd) {
+-		if (!trial.frame_returned || trial.burst_completed != 1)
+-			ret = -ENODATA;
+-		else
+-			byt_fw_copy_scene(capture->pixels, trial.burst_frames[0], layout);
+-	}
++
+ free_pages:
+ 	while (allocated)
+ 		__free_page(pages[--allocated]);
+@@ -2222,7 +2256,8 @@
+ 	};
+ 	const u8 *data;
+ 	unsigned int data_pages = BYT_FW_PAGES;
+-	const struct byt_fw_copy_layout layout = byt_copy_layout(true, capture && capture->hd);
++	const struct byt_fw_copy_layout layout = byt_copy_layout(true, capture && capture->hd,
++							     capture && capture->hd && capture->should_stop);
+ 	int ret;
+
+ 	if (operation != ATOMISP_FW_STAGE)
+@@ -2240,6 +2275,8 @@
+ 	if (operation == ATOMISP_FW_COPY_VGA_PAIR || operation == ATOMISP_FW_COPY_VGA_BURST ||
+ 	    operation == ATOMISP_FW_COPY_VGA_SCENE)
+ 		data_pages += 1 + layout.frame_pages;
++	if (capture && capture->hd && capture->should_stop)
++		data_pages = layout.input / SZ_4K + BYT_FW_COPY_INPUT_COUNT * layout.input_pages - 1;
+
+ 	ret = request_firmware_direct(&firmware, BYT_FW_NAME, device);
+ 	if (ret)
+@@ -2291,7 +2328,7 @@
+ 	if (!capture || !capture->start_sensor || !capture->stop_sensor)
+ 		return -EINVAL;
+ 	if (capture->should_stop) {
+-		if (capture->hd || !capture->get_frame || !capture->frame_ready ||
++		if (!capture->get_frame || !capture->frame_ready ||
+ 		    !capture->stream_seconds || capture->stream_seconds > ATOMISP_VGA_MAX_STREAM_SECONDS)
+ 			return -EINVAL;
+ 	} else if (!capture->pixels) {
+@@ -2315,7 +2352,8 @@
+ 	if (ret)
+ 		goto unlock;
+ 	ret = byt_trial_firmware(pm, &pm->graphics->dev,
+-				 capture->hd ? ATOMISP_FW_COPY_VGA : ATOMISP_FW_COPY_VGA_SCENE, capture);
++				 capture->hd && !capture->should_stop ? ATOMISP_FW_COPY_VGA :
++							      ATOMISP_FW_COPY_VGA_SCENE, capture);
+ 	if (pm->model.state == ATOMISP_ACTIVE) {
+ 		int suspend_ret = transition_locked(pm, BYT_ISP_POWER_ON, atomisp_suspend);
+
+--- a/tests/sensor/mt9m114_id_test.c
++++ b/tests/sensor/mt9m114_id_test.c
+@@ -26,6 +26,8 @@
+ #define MT9M114_HD_WIDTH 1280
+ #define MT9M114_HD_HEIGHT 720
+ #define MT9M114_AE_TRACK_ALGO 0xa804
++#define MT9M114_AET_MAX_FRAME_RATE 0xc88c
++#define MT9M114_AET_MIN_FRAME_RATE 0xc88e
+ #define MT9M114_VIRTUAL_COARSE 0xc83c
+ #define MT9M114_VIRTUAL_GAIN 0xc836
+ #define MT9M114_CONFIG_FRAME_LINES 0xc812
+@@ -33,6 +35,7 @@
+ #define MT9M114_HD_FRAME_LINES 775
+ #define MT9M114_DEFAULT_EXPOSURE_LINES 450
+ #define MT9M114_SENSOR_FRAME_LINES 0x300a
++#define MT9M114_SENSOR_LINE_CLOCKS 0x300c
+ #define MT9M114_SENSOR_COARSE 0x3012
+ #define MT9M114_SENSOR_GAIN 0x305e
+ #define MT9M114_CHANGE_CONFIG 0x28
+@@ -55,6 +58,14 @@
+ static DEFINE_MUTEX(managed_lock);
+ static struct i2c_client *managed_sensor;
+ static bool managed_streaming;
++
++static unsigned short hd_trial_frame_lines = MT9M114_HD_FRAME_LINES;
++module_param(hd_trial_frame_lines, ushort, 0644);
++MODULE_PARM_DESC(hd_trial_frame_lines, "Frame length for the supervised 720p timing trial");
++
++static bool hd_short_window;
++module_param(hd_short_window, bool, 0644);
++MODULE_PARM_DESC(hd_short_window, "Use a centered 728-row active readout for the 720p test");
+
+ static bool small_frame;
+ module_param(small_frame, bool, 0444);
+@@ -320,7 +331,18 @@
+ 	};
+ 	struct device *dev = &client->dev;
+ 	u16 output, width, height, mode;
+-	int ret;
++	u16 frame_lines = READ_ONCE(hd_trial_frame_lines);
++	u16 configured_lines, physical_lines, physical_clocks;
++	u16 rate_min, rate_max;
++	u16 y_start, y_end, last_row;
++	bool short_window = READ_ONCE(hd_short_window);
++	u16 frame_rate;
++	int ret;
++
++	if (hd && frame_lines != MT9M114_HD_FRAME_LINES &&
++	    frame_lines != 2 * MT9M114_HD_FRAME_LINES &&
++	    frame_lines != 4 * MT9M114_HD_FRAME_LINES)
++		return -ERANGE;
+
+ 	ret = mt9m114_wait_command(client, false);
+ 	if (ret)
+@@ -328,6 +350,21 @@
+ 	ret = mt9m114_write_mode(client, mt9m114_vga_raw10, ARRAY_SIZE(mt9m114_vga_raw10));
+ 	if (!ret && hd)
+ 		ret = mt9m114_write_mode(client, mt9m114_hd_raw10, ARRAY_SIZE(mt9m114_hd_raw10));
++	/* Keep the output crop and line clocks fixed while shortening the active readout. */
++	if (!ret && hd && short_window)
++		ret = mt9m114_write(client, 0xc800, 2, 124);
++	if (!ret && hd && short_window)
++		ret = mt9m114_write(client, 0xc804, 2, 851);
++	if (!ret && hd && short_window)
++		ret = mt9m114_write(client, 0xc818, 2, 723);
++	if (!ret && hd && frame_lines != MT9M114_HD_FRAME_LINES)
++		ret = mt9m114_write(client, MT9M114_CONFIG_FRAME_LINES, 2, frame_lines);
++	/* Match the image-processing firmware's frame-rate limits to the sensor timing. */
++	frame_rate = hd ? (30U << 8) * MT9M114_HD_FRAME_LINES / frame_lines : 0;
++	if (!ret && hd)
++		ret = mt9m114_write(client, MT9M114_AET_MIN_FRAME_RATE, 2, frame_rate);
++	if (!ret && hd)
++		ret = mt9m114_write(client, MT9M114_AET_MAX_FRAME_RATE, 2, frame_rate);
+ 	if (!ret && small_frame)
+ 		ret = mt9m114_write_mode(client, crop, ARRAY_SIZE(crop));
+ 	if (ret)
+@@ -366,6 +403,39 @@
+ 	if (width != (hd ? MT9M114_HD_WIDTH : small_frame ? MT9M114_SMALL_SIZE : 640) ||
+ 	    height != (hd ? MT9M114_HD_HEIGHT : small_frame ? MT9M114_SMALL_SIZE : 480))
+ 		return -EIO;
++	if (hd) {
++		ret = mt9m114_read(client, MT9M114_CONFIG_FRAME_LINES, 2, &configured_lines);
++		if (!ret)
++			ret = mt9m114_read(client, MT9M114_SENSOR_FRAME_LINES, 2, &physical_lines);
++		if (!ret)
++			ret = mt9m114_read(client, MT9M114_SENSOR_LINE_CLOCKS, 2, &physical_clocks);
++		if (!ret)
++			ret = mt9m114_read(client, MT9M114_AET_MIN_FRAME_RATE, 2, &rate_min);
++		if (!ret)
++			ret = mt9m114_read(client, MT9M114_AET_MAX_FRAME_RATE, 2, &rate_max);
++		if (ret)
++			return ret;
++		ret = mt9m114_read(client, 0xc800, 2, &y_start);
++		if (!ret)
++			ret = mt9m114_read(client, 0xc804, 2, &y_end);
++		if (!ret)
++			ret = mt9m114_read(client, 0xc818, 2, &last_row);
++		if (ret)
++			return ret;
++		dev_info(dev, "720p active readout rows %u..%u, color pipeline last row %u\n",
++			 y_start, y_end, last_row);
++		if (y_start != (short_window ? 124 : 120) ||
++		    y_end != (short_window ? 851 : 855) ||
++		    last_row != (short_window ? 723 : 731))
++			return -ERANGE;
++		dev_info(dev, "720p timing requested %u lines, configured %u lines, physical %u lines, %u line clocks\n",
++			 frame_lines, configured_lines, physical_lines, physical_clocks);
++		dev_info(dev, "720p frame-rate limits requested %u readback %u/%u (1/256 fps)\n",
++			 frame_rate, rate_min, rate_max);
++		if (configured_lines != frame_lines || physical_clocks != 1600 ||
++		    rate_min != frame_rate || rate_max != frame_rate)
++			return -ERANGE;
++	}
+ 	dev_info(dev, "sensor reported streaming state 0x31 in %ux%u RAW10 %s mode, port control %#06x\n",
+ 		 width, height, scene ? "live-scene" : "color-bar", output);
+ 	return 0;
+--- a/tests/v4l2/atomisp_vga_v4l2.c
++++ b/tests/v4l2/atomisp_vga_v4l2.c
+@@ -30,6 +30,9 @@
+ };
+
+ static struct atomisp_vga_video vga;
++static bool hd_pair_trial;
++module_param(hd_pair_trial, bool, 0444);
++
+ static bool continuous;
+ module_param(continuous, bool, 0444);
+ MODULE_PARM_DESC(continuous, "Enable supervised streaming");
+@@ -92,7 +95,7 @@
+
+ static int vga_try_fmt(struct file *file, void *priv, struct v4l2_format *format)
+ {
+-	bool hd = !continuous && format->fmt.pix.width == ATOMISP_HD_WIDTH &&
++	bool hd = (!continuous || hd_pair_trial) && format->fmt.pix.width == ATOMISP_HD_WIDTH &&
+ 		  format->fmt.pix.height == ATOMISP_HD_HEIGHT;
+
+ 	return vga_format(format, hd);
+@@ -109,7 +112,7 @@
+
+ static int vga_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *size)
+ {
+-	if (size->index > 1 || (size->index && continuous) ||
++	if (size->index > 1 || (size->index && continuous && !hd_pair_trial) ||
+ 	    size->pixel_format != V4L2_PIX_FMT_SGRBG10)
+ 		return -EINVAL;
+ 	size->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+--- a/tests/v4l2/check-stream.c
++++ b/tests/v4l2/check-stream.c
+@@ -15,7 +15,6 @@
+ #include <linux/videodev2.h>
+
+ #define BUFFER_COUNT 4
+-#define FRAME_BYTES (640 * 480 * 2)
+ #define US_PER_SECOND 1000000ULL
+
+ struct mapping {
+@@ -70,7 +69,7 @@
+ }
+
+ static int read_stream(int fd, const struct mapping maps[BUFFER_COUNT], unsigned long seconds,
+-		       unsigned char *previous)
++		       unsigned char *previous, size_t frame_bytes)
+ {
+ 	struct pollfd poller = { .fd = fd, .events = POLLIN };
+ 	uint64_t first = 0, last = 0, longest_gap = 0;
+@@ -92,8 +91,8 @@
+ 		}
+ 		if (CAMERA_IOCTL(fd, VIDIOC_DQBUF, &frame) < 0)
+ 			return -1;
+-		if (frame.index >= BUFFER_COUNT || frame.bytesused != FRAME_BYTES ||
+-		    maps[frame.index].length < FRAME_BYTES || (frame.flags & V4L2_BUF_FLAG_ERROR) ||
++		if (frame.index >= BUFFER_COUNT || frame.bytesused != frame_bytes ||
++		    maps[frame.index].length < frame_bytes || (frame.flags & V4L2_BUF_FLAG_ERROR) ||
+ 		    (frame.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) != V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
+ 			fprintf(stderr, "Invalid frame or timestamp flags\n");
+ 			return -1;
+@@ -111,9 +110,9 @@
+ 			if (timestamp - last > longest_gap)
+ 				longest_gap = timestamp - last;
+ 			gaps += frame.sequence - sequence - 1;
+-			changed += memcmp(previous, maps[frame.index].data, FRAME_BYTES) != 0;
++			changed += memcmp(previous, maps[frame.index].data, frame_bytes) != 0;
+ 		}
+-		memcpy(previous, maps[frame.index].data, FRAME_BYTES);
++		memcpy(previous, maps[frame.index].data, frame_bytes);
+ 		sequence = frame.sequence;
+ 		last = timestamp;
+ 		frames++;
+@@ -138,35 +137,39 @@
+ 	char *end;
+ 	unsigned long seconds;
+ 	int fd, result = EXIT_FAILURE;
+-	unsigned char *previous;
++	unsigned char *previous = NULL;
++	size_t frame_bytes;
+
+ 	if (argc != 3)
+ 		goto usage;
+ 	seconds = strtoul(argv[2], &end, 10);
+ 	if (*end || seconds < 1 || seconds > 15)
+ 		goto usage;
+-	previous = malloc(FRAME_BYTES);
+-	if (!previous) {
+-		perror("malloc");
+-		return EXIT_FAILURE;
+-	}
+ 	fd = open(argv[1], O_RDWR | O_NONBLOCK);
+ 	if (fd < 0) {
+ 		perror(argv[1]);
+-		free(previous);
+ 		return EXIT_FAILURE;
+ 	}
+ 	if (CAMERA_IOCTL(fd, VIDIOC_G_FMT, &format) < 0)
+ 		goto out;
+-	if (format.fmt.pix.width != 640 || format.fmt.pix.height != 480 ||
+-	    format.fmt.pix.pixelformat != V4L2_PIX_FMT_SGRBG10 ||
+-	    format.fmt.pix.bytesperline != 1280 || format.fmt.pix.sizeimage != FRAME_BYTES) {
+-		fprintf(stderr, "Expected 640 × 480 BA10 with a 1280-byte stride\n");
++	const struct v4l2_pix_format *pix = &format.fmt.pix;
++
++	frame_bytes = (size_t)pix->width * pix->height * 2;
++	if (!((pix->width == 640 && pix->height == 480) ||
++	      (pix->width == 1280 && pix->height == 720)) ||
++	    pix->pixelformat != V4L2_PIX_FMT_SGRBG10 ||
++	    pix->bytesperline != pix->width * 2 || pix->sizeimage != frame_bytes) {
++		fprintf(stderr, "Expected packed 640 × 480 or 1280 × 720 BA10\n");
++		goto out;
++	}
++	previous = malloc(frame_bytes);
++	if (!previous) {
++		perror("malloc");
+ 		goto out;
+ 	}
+ 	if (queue_buffers(fd, maps) || CAMERA_IOCTL(fd, VIDIOC_STREAMON, &type) < 0)
+ 		goto out;
+-	if (!read_stream(fd, maps, seconds, previous))
++	if (!read_stream(fd, maps, seconds, previous, frame_bytes))
+ 		result = EXIT_SUCCESS;
+ 	if (CAMERA_IOCTL(fd, VIDIOC_STREAMOFF, &type) < 0)
+ 		result = EXIT_FAILURE;

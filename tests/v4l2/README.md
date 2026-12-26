@@ -74,6 +74,38 @@ A separate sweep set the sensor's minimum and maximum frame-rate controls along 
 
 Three repeats at the 7.5 frames-per-second setting reproduced the stall. The sensor read back the requested limits each time, while matching frame-end notifications landed 26.6–32.2 milliseconds apart. The tests did not establish a slower output cadence. In all three repeats, only the first descriptor returned and the second output still contained eight complete rows. Firmware termination and sensor standby were verified after every repeat.
 
+### Input packet headers at the 720p stall
+
+Six color-bar captures produced the same two input buffers. Each began with a frame-start word and ended with a frame-end word. The first held 728 long packets and the second held eight. All long packets had data type `0x2b` (10-bit raw Bayer) and a 1,610-byte payload, equivalent to 1,288 packed pixels. The memory records were 1,632 bytes apart. The two packet counts sum to the 736 long packets reported by acquisition at the stall. This establishes how acquisition stored the packets, although the trace did not capture the electrical signal between the sensor and receiver. [Linux input buffer layout](https://sources.debian.org/src/linux/6.1.4-1/drivers/staging/media/atomisp/pci/sh_css_mipi.c)
+
+In the first shorter-window experiment, the sensor read rows 124 through 851 instead of 120 through 855. The color pipeline last-row setting moved from 731 to 723. The programmed output remained 1280 × 720. The comparison used the same imaging-unit build and buffer layout, with 775 configured frame lines and 1,600 clocks per line. It returned two matching 720p frames 36.6 milliseconds apart. Each serial input buffer held 728 long packets bounded by frame markers. [Linux sensor row-window calculation](https://code.googlesource.com/linux/torvalds/linux/+/8abc1c8badc11c859bb4ba43211611347e59c55c/drivers/media/i2c/mt9m114.c#825)
+
+In a separate supervised boot, the shorter window returned both complete frames on all three runs. All six frames matched the established 720p color-bar checksum. The two frames in each pair arrived 27.5–34.8 milliseconds apart. The original-window controls before and after the shortened-window runs both reproduced the eight-row cutoff. Firmware termination and sensor standby were verified after all five runs.
+
+### Experimental live 720p stream
+
+The [720p stream trial patch](720p-stream-trial.patch) contains the tested shorter sensor window, two preloaded output buffers with reuse, and a stream checker that accepts 720p. On board `815D` with Debian kernel `6.1.0-59-amd64`, one live run delivered 88 complete frames in 3.025 seconds, approximately 28.8 frames per second between the first and last frame. All 87 adjacent pairs differed, the video-device sequence showed zero gaps, and the longest interval was 38.7 milliseconds. Aggregate processor utilization over the capture command was 20.3%. The checker compared frames in memory. Stream-off, firmware termination, memory mapping restoration, and sensor standby were verified.
+
+Apply the patch from the repository root in a clean checkout before building the modules. Follow the [build-from-source instructions](../../INSTALL.md#build-from-source) and use the supervised one-time test boot. Build the patched checker on the build machine and copy it to the tablet alongside the four modules.
+
+```bash
+git apply --check tests/v4l2/720p-stream-trial.patch
+git apply tests/v4l2/720p-stream-trial.patch
+cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/v4l2/check-stream.c -o check-stream
+```
+
+In the trial boot, use these module options in place of the standard capture options in the installation guide. Set `node` to the device listed under `AtomISP VGA diagnostic`. Run the following as root after loading the video dependencies.
+
+```bash
+insmod "$MODULES/mt9m114_id_test.ko" reset_gpio=1 managed=1 scene=1 \
+    scene_manual=1 scene_exposure_lines=200 hd_short_window=1 hd_trial_frame_lines=775
+insmod "$MODULES/atomisp_vga_v4l2.ko" continuous=1 stream_seconds=5 hd_pair_trial=1
+v4l2-ctl -d "$node" --set-fmt-video=width=1280,height=720,pixelformat=BA10
+"$MODULES/check-stream" "$node" 3
+```
+
+Check for successful firmware termination and verified sensor standby before returning to the stock boot. This result covers a three-second supervised raw capture. For routine use, the unpatched driver provides 720p snapshots and 640 × 480 streaming.
+
 ## Capture a live scene
 
 For a lit scene, load the sensor in managed mode with its verified manual exposure. Use this command in place of the sensor `insmod` in the capture procedure above, then repeat the same two independent captures.

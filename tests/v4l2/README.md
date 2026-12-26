@@ -1,6 +1,6 @@
 # AtomISP Video4Linux2 capture trial
 
-This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers one 640 × 480 snapshot per stream start by default, [1280 × 720 color-bar snapshots](#capture-720p-color-bars), and opt-in 640 × 480 streaming for supervised trials. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. At 640 × 480, each row is 1,280 bytes and each frame is 614,400 bytes.
+This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers one 640 × 480 snapshot per stream start by default, 1280 × 720 snapshots, and opt-in 640 × 480 streaming for supervised trials. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. At 640 × 480, each row is 1,280 bytes and each frame is 614,400 bytes.
 
 ## Build
 
@@ -67,6 +67,23 @@ insmod ../sensor/mt9m114_id_test.ko reset_gpio=1 managed=1 scene=1 scene_manual=
 ```
 
 Check for `live-scene mode` in the sensor log. The output files contain the raw Bayer mosaic. To view them as color images, demosaic the `BA10` data and rotate the preview 180 degrees if needed for the sensor's mounting orientation. The capture device returns the sensor's native orientation.
+
+### Capture and view a live 720p snapshot
+
+With the same manual sensor settings and the video module in snapshot mode, request 1280 × 720. The video device checks the exposure before starting the imaging unit. The 720p mode accepts 1 through 773 exposure lines. Write a new setting between captures using the [sensor control](../sensor/README.md).
+
+```bash
+v4l2-ctl -d "$node" --set-fmt-video=width=1280,height=720,pixelformat=BA10 \
+    --stream-mmap=2 --stream-poll --stream-count=1 --stream-to=scene-720p.ba10
+test "$(wc -c < scene-720p.ba10)" -eq 1843200
+
+cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic ba10-to-grbg16.c -o /tmp/atomisp-ba10-to-grbg16
+/tmp/atomisp-ba10-to-grbg16 --size 1280x720 < scene-720p.ba10 |
+    ffmpeg -f rawvideo -pixel_format bayer_grbg16le -video_size 1280x720 -i pipe:0 \
+        -vf format=rgb24,hflip,vflip -frames:v 1 -threads 1 scene-720p.png
+```
+
+On HP board `815D` with Debian kernel `6.1.0-59-amd64`, three separate 720p live captures each returned 720 complete rows and 921,600 valid Bayer samples. The sensor read back 200, 450, and 200 manual exposure lines with constant analog gain. In the center patch, median green brightness changed from 26 to 56 and back to 25 on the 10-bit scale. A request for 774 lines failed before a firmware or sensor start. The tablet captured live 640 × 480 frames before and after the 720p captures in the same boot. Firmware termination and sensor standby were verified after all five successful captures.
 
 ## Stream and reopen
 

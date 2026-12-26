@@ -76,7 +76,8 @@ struct atomisp_vga_destination {
 struct atomisp_vga_capture {
 	void *pixels;
 	bool hd;
-	int (*start_sensor)(bool hd);
+	u16 exposure_lines;
+	int (*start_sensor)(bool hd, u16 exposure_lines);
 	int (*stop_sensor)(void);
 	/* Supply all three callbacks for streaming, or pixels for a snapshot. */
 	void *context;

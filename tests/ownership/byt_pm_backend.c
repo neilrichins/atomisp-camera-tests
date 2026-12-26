@@ -794,7 +794,8 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 	/* Allow the sensor module's ACPI power transitions while the ISP owns the window. */
 	iosf_mbi_punit_release();
 	if (trial->capture) {
-		ret = trial->capture->start_sensor(trial->capture->hd);
+		ret = trial->capture->start_sensor(trial->capture->hd,
+						  trial->capture->exposure_lines);
 		if (ret)
 			goto stop_waiting;
 		trial->sensor_started = true;
@@ -2164,7 +2165,8 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		}
 		if (trial.frame_returned || (trial.copy_frame && !intact)) {
 			int frame_result = byt_fw_report_frame(pm, &data[descriptor_page + 1],
-							      trial.frame_returned, layout, 1, false, false);
+							      trial.frame_returned, layout, 1,
+							      capture && capture->exposure_lines, false);
 
 			if (!ret)
 				ret = frame_result;

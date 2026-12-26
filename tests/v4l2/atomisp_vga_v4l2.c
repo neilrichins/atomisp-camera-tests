@@ -225,7 +225,7 @@ static void vga_capture_work(struct work_struct *work)
 		vga_get_frame(video, &frame);
 		capture.pixels = frame.pixels;
 	}
-	ret = mt9m114_managed_check(capture.hd);
+	ret = mt9m114_managed_prepare(capture.hd, &capture.exposure_lines);
 	if (!ret)
 		ret = atomisp_byt_pm_capture_vga(&capture);
 	if (ret) {

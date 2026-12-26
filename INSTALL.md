@@ -163,7 +163,7 @@ test "$(wc -c < bars.ba10)" -eq 614400
 journalctl -k -b --no-pager -g 'firmware termination|sensor standby|unverified'
 ```
 
-Check for successful firmware termination and verified sensor standby. If restoration is unverified, return to the stock boot before doing another camera operation. See the [capture guide](tests/v4l2/README.md) for live scenes, 720p color bars, and preview applications.
+Check for successful firmware termination and verified sensor standby. If restoration is unverified, return to the stock boot before doing another camera operation. See the [capture guide](tests/v4l2/README.md) for live scenes, 720p snapshots, and preview applications.
 
 ## 4. Return to stock and remove the test files
 

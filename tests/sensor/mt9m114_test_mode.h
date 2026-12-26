@@ -68,7 +68,7 @@ static const struct mt9m114_test_register mt9m114_hd_raw10[] = {
 	{ 0xc80a, 0xa07f, 2 },
 	{ 0xc80e, 0x00db, 2 },
 	{ 0xc810, 0x05bd, 2 },
-	{ MT9M114_CONFIG_FRAME_LINES, 0x0307, 2 },
+	{ MT9M114_CONFIG_FRAME_LINES, MT9M114_HD_FRAME_LINES, 2 },
 	{ 0xc814, 0x0640, 2 },
 	{ 0xc816, 0x0060, 2 },
 	{ 0xc818, 0x02db, 2 },

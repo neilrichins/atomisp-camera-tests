@@ -30,6 +30,7 @@
 #define MT9M114_VIRTUAL_GAIN 0xc836
 #define MT9M114_CONFIG_FRAME_LINES 0xc812
 #define MT9M114_VGA_FRAME_LINES 1280
+#define MT9M114_HD_FRAME_LINES 775
 #define MT9M114_DEFAULT_EXPOSURE_LINES 450
 #define MT9M114_SENSOR_FRAME_LINES 0x300a
 #define MT9M114_SENSOR_COARSE 0x3012
@@ -242,9 +243,8 @@ static int mt9m114_set_state(struct i2c_client *client, u8 next, u8 expected)
 	return -ETIMEDOUT;
 }
 
-static int mt9m114_scene_exposure(struct i2c_client *client)
+static int mt9m114_scene_exposure(struct i2c_client *client, u16 coarse)
 {
-	const u16 coarse = READ_ONCE(scene_exposure_lines);
 	const u16 analogue_gain = 64;
 	u16 configured_lines;
 	int ret;
@@ -304,7 +304,7 @@ static int mt9m114_write_mode(struct i2c_client *client,
 	return 0;
 }
 
-static int mt9m114_start_stream(struct i2c_client *client, bool hd)
+static int mt9m114_start_stream(struct i2c_client *client, bool hd, u16 exposure_lines)
 {
 	static const struct mt9m114_test_register crop[] = {
 		{ 0xc858, MT9M114_SMALL_SIZE, 2 },
@@ -337,8 +337,8 @@ static int mt9m114_start_stream(struct i2c_client *client, bool hd)
 		ret = mt9m114_write(client, 0xc84d, 1, 0x04);
 	if (!ret)
 		ret = mt9m114_write(client, 0xc84c, 1, scene ? 0x00 : 0x02);
-	if (!ret && scene_manual)
-		ret = mt9m114_scene_exposure(client);
+	if (!ret && exposure_lines)
+		ret = mt9m114_scene_exposure(client, exposure_lines);
 	if (!ret)
 		ret = mt9m114_set_state(client, MT9M114_CHANGE_CONFIG, MT9M114_STREAMING);
 	if (ret)
@@ -347,7 +347,7 @@ static int mt9m114_start_stream(struct i2c_client *client, bool hd)
 	if (ret || mode != (scene ? 0x00 : 0x02)) {
 		return ret ? ret : -EIO;
 	}
-	if (scene_manual) {
+	if (exposure_lines) {
 		ret = mt9m114_scene_exposure_readback(client);
 		if (ret)
 			return ret;
@@ -377,7 +377,7 @@ static int mt9m114_test_stream(struct i2c_client *client)
 	u16 before, after, standby_counter, standby_later;
 	int ret, stop;
 
-	ret = mt9m114_start_stream(client, false);
+	ret = mt9m114_start_stream(client, false, scene_manual ? READ_ONCE(scene_exposure_lines) : 0);
 	if (ret)
 		goto standby;
 	ret = mt9m114_read(client, MT9M114_HEARTBEAT, 2, &before);
@@ -412,18 +412,26 @@ standby:
 	return ret;
 }
 
-int mt9m114_managed_check(bool hd)
+int mt9m114_managed_prepare(bool hd, u16 *exposure_lines)
 {
-	int ret;
+	const u16 lines = scene_manual ? READ_ONCE(scene_exposure_lines) : 0;
+	int ret = 0;
 
 	mutex_lock(&managed_lock);
-	ret = managed_sensor ? 0 : -ENODEV;
+	if (!managed_sensor)
+		ret = -ENODEV;
+	else if (hd && scene && !scene_manual)
+		ret = -EOPNOTSUPP;
+	else if (hd && lines > MT9M114_HD_FRAME_LINES - 2)
+		ret = -ERANGE;
+	else
+		*exposure_lines = lines;
 	mutex_unlock(&managed_lock);
-	return hd && scene ? -EOPNOTSUPP : ret;
+	return ret;
 }
-EXPORT_SYMBOL_GPL(mt9m114_managed_check);
+EXPORT_SYMBOL_GPL(mt9m114_managed_prepare);
 
-int mt9m114_managed_start(bool hd)
+int mt9m114_managed_start(bool hd, u16 exposure_lines)
 {
 	int ret = -ENODEV;
 
@@ -434,7 +442,7 @@ int mt9m114_managed_start(bool hd)
 		} else {
 			mt9m114_toggle_reset(i2c_get_clientdata(managed_sensor));
 			msleep(50);
-			ret = mt9m114_start_stream(managed_sensor, hd);
+			ret = mt9m114_start_stream(managed_sensor, hd, exposure_lines);
 			if (ret)
 				mt9m114_set_state(managed_sensor, MT9M114_ENTER_STANDBY, MT9M114_STANDBY);
 			else

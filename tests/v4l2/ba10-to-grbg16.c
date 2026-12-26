@@ -7,29 +7,47 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FRAME_WIDTH 640
-#define FRAME_BYTES (FRAME_WIDTH * 480 * 2)
+#define VGA_WIDTH 640
+#define VGA_HEIGHT 480
+#define HD_WIDTH 1280
+#define HD_HEIGHT 720
 
 int main(int argc, char **argv)
 {
-	static uint8_t frame[FRAME_BYTES];
+	static uint8_t frame[HD_WIDTH * HD_HEIGHT * 2];
 	unsigned long step = 1, skip = 0;
 	double gains[4] = { 1, 1, 1, 1 };
-	bool apply_gains = argc > 1 && strcmp(argv[1], "--gains") == 0;
+	unsigned int width = VGA_WIDTH, height = VGA_HEIGHT;
+	bool apply_gains;
 	int arg = 1;
-	size_t bytes;
+	size_t bytes, frame_bytes;
 
+	if (argc > arg && strcmp(argv[arg], "--size") == 0) {
+		if (++arg >= argc)
+			goto usage;
+		if (strcmp(argv[arg], "1280x720") == 0) {
+			width = HD_WIDTH;
+			height = HD_HEIGHT;
+		} else if (strcmp(argv[arg], "640x480") != 0) {
+			goto usage;
+		}
+		arg++;
+	}
+	frame_bytes = width * height * 2;
+	apply_gains = argc > arg && strcmp(argv[arg], "--gains") == 0;
 	if (apply_gains) {
 		double rgb[3];
 
-		if (argc < 5)
+		if (argc < arg + 4)
 			goto usage;
+		arg++;
 		for (int channel = 0; channel < 3; channel++) {
+			const char *value = argv[arg++];
 			char *end;
 
 			errno = 0;
-			rgb[channel] = strtod(argv[2 + channel], &end);
-			if (errno || end == argv[2 + channel] || *end ||
+			rgb[channel] = strtod(value, &end);
+			if (errno || end == value || *end ||
 			    !isfinite(rgb[channel]) || rgb[channel] <= 0)
 				goto usage;
 		}
@@ -37,7 +55,6 @@ int main(int argc, char **argv)
 		gains[0] = gains[3] = rgb[1];
 		gains[1] = rgb[0];
 		gains[2] = rgb[2];
-		arg = 5;
 	}
 
 	if (argc == arg + 1) {
@@ -51,12 +68,12 @@ int main(int argc, char **argv)
 		goto usage;
 	}
 
-	while ((bytes = fread(frame, 1, sizeof(frame), stdin)) == sizeof(frame)) {
+	while ((bytes = fread(frame, 1, frame_bytes, stdin)) == frame_bytes) {
 		if (skip) {
 			skip--;
 			continue;
 		}
-		for (size_t i = 0; i < sizeof(frame); i += 2) {
+		for (size_t i = 0; i < frame_bytes; i += 2) {
 			unsigned int sample = frame[i] | ((unsigned int)frame[i + 1] << 8);
 			unsigned int expanded;
 
@@ -68,7 +85,7 @@ int main(int argc, char **argv)
 			expanded = (sample << 6) | (sample >> 4);
 			if (apply_gains) {
 				size_t pixel = i / 2;
-				size_t channel = (pixel / FRAME_WIDTH % 2) * 2 + pixel % 2;
+				size_t channel = (pixel / width % 2) * 2 + pixel % 2;
 				double corrected = expanded * gains[channel];
 
 				expanded = corrected >= 65535.0 ? 65535 : (unsigned int)(corrected + 0.5);
@@ -76,7 +93,7 @@ int main(int argc, char **argv)
 			frame[i] = expanded & 0xff;
 			frame[i + 1] = expanded >> 8;
 		}
-		if (fwrite(frame, 1, sizeof(frame), stdout) != sizeof(frame)) {
+		if (fwrite(frame, 1, frame_bytes, stdout) != frame_bytes) {
 			perror("Writing Bayer frame");
 			return EXIT_FAILURE;
 		}
@@ -97,7 +114,7 @@ int main(int argc, char **argv)
 	return EXIT_SUCCESS;
 
 usage:
-	fprintf(stderr, "Usage: %s [--gains RED GREEN BLUE] [FRAME_STEP] < ba10.raw > grbg16le.raw\n",
+	fprintf(stderr, "Usage: %s [--size 640x480|1280x720] [--gains RED GREEN BLUE] [FRAME_STEP]\n",
 		argv[0]);
 	return EXIT_FAILURE;
 }

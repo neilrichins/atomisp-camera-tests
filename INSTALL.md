@@ -8,15 +8,15 @@ Before starting, confirm that you can select the stock Debian entry at the physi
 
 ### Use the prebuilt test bundle
 
-Download the module archive and `SHA256SUMS` from the [GitHub test release](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/releases/tag/v0.1.0-test.1). In the download directory, verify the archive before extracting it.
+Download the module archive and `SHA256SUMS` from the [GitHub test release](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/releases/tag/v0.1.0-test.2). In the download directory, verify the archive before extracting it.
 
 ```bash
-archive=atomisp-v0.1.0-test.1-6.1.0-59-amd64.tar.gz
+archive=atomisp-v0.1.0-test.2-6.1.0-59-amd64.tar.gz
 sha256sum --strict --check <(awk -v archive="$archive" '$2 == archive' SHA256SUMS) &&
     tar -xzf "$archive"
 ```
 
-Set `MODULES` to the absolute path of the extracted `atomisp-v0.1.0-test.1-6.1.0-59-amd64` directory. Obtain a trusted copy of `shisp_2400b0_v21.bin` separately and check its release with the [firmware metadata tool](tests/firmware/README.md). Continue to [Prepare a separate boot image](#2-prepare-a-separate-boot-image).
+Set `MODULES` to the absolute path of the extracted `atomisp-v0.1.0-test.2-6.1.0-59-amd64` directory. Obtain a trusted copy of `shisp_2400b0_v21.bin` separately and check its release with the [firmware metadata tool](tests/firmware/README.md). Continue to [Prepare a separate boot image](#2-prepare-a-separate-boot-image).
 
 ### Build from source
 
@@ -177,7 +177,7 @@ test "$(wc -c < bars.ba10)" -eq 614400
 journalctl -k -b --no-pager -g 'firmware termination|sensor standby|unverified'
 ```
 
-Check for successful firmware termination and verified sensor standby. If restoration is unverified, return to the stock boot before doing another camera operation. See the [capture guide](tests/v4l2/README.md) for live scenes, 720p snapshots, and preview applications.
+Check for successful firmware termination and verified sensor standby. If restoration is unverified, return to the stock boot before doing another camera operation. See the [capture guide](tests/v4l2/README.md) for snapshots, raw streaming at both resolutions, and preview applications.
 
 ## 4. Return to stock and remove the test files
 

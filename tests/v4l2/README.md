@@ -1,6 +1,6 @@
 # AtomISP Video4Linux2 capture trial
 
-This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers one 640 × 480 snapshot per stream start by default, 1280 × 720 snapshots, and opt-in 640 × 480 streaming for supervised trials. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. At 640 × 480, each row is 1,280 bytes and each frame is 614,400 bytes.
+This module exposes a root-only Video4Linux2 (V4L2) capture device on HP board `815D`. It offers snapshots and opt-in supervised streaming at 640 × 480 and 1280 × 720. The device starts in 640 × 480 snapshot mode. The `BA10` format stores each 10-bit green-red-blue-green (GRBG) Bayer sample in a little-endian 16-bit word. At 640 × 480, each row is 1,280 bytes and each frame is 614,400 bytes.
 
 ## Build
 
@@ -54,7 +54,7 @@ test "$(wc -c < bars-720p.ba10)" -eq 1843200
 v4l2-ctl -d "$node" --set-fmt-video=width=640,height=480,pixelformat=BA10
 ```
 
-In the 720p mode, the larger firmware buffers span two second-level page tables in the imaging unit's memory-management unit. The video device continues to offer 640 × 480 in continuous mode. [Linux page-table implementation](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/mmu/isp_mmu.c) · [Linux sensor timing table](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/mt9m114.h)
+In the 720p mode, the larger firmware buffers span two second-level page tables in the imaging unit's memory-management unit. [Linux page-table implementation](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/pci/mmu/isp_mmu.c) · [Linux sensor timing table](https://github.com/torvalds/linux/blob/v6.1/drivers/staging/media/atomisp/i2c/mt9m114.h)
 
 On HP board `815D` with Debian kernel `6.1.0-59-amd64`, two separate 720p opens returned identical 1,843,200-byte snapshots. Both contained eight complete color bars and all 921,600 valid Bayer samples. In the same supervised boot, the 640 × 480 snapshots taken before and after the 720p opens matched byte for byte, and a subsequent continuous run delivered 60 complete 640 × 480 frames. The kernel verified firmware termination and sensor standby after all five runs. The 720p snapshot path requests one firmware frame per capture.
 
@@ -64,7 +64,7 @@ The earlier burst and a two-frame trial both returned one complete 720p color-ba
 
 Deferring validation and delivery to userspace until after firmware shutdown gave the same descriptor and packet counts. The first buffer contained all 720 rows. The unreturned second buffer held eight complete rows, and its other 911,360 samples still held their original fill values. The trial withheld both buffers from userspace because the pair did not complete.
 
-A repeat queued both descriptors before the pipeline and sensor started. The packet counts and eight-row cutoff matched the deferred-validation trial. Firmware termination and sensor standby were verified after both captures. Continuous capture remains available at 640 × 480.
+A repeat queued both descriptors before the pipeline and sensor started. The packet counts and eight-row cutoff matched the deferred-validation trial. Firmware termination and sensor standby were verified after both captures.
 
 Increasing the configured sensor frame length from 775 to 1,550 and 3,100 lines left the measured interval between matching frame-end notifications at roughly 34–36 milliseconds. All four runs retained the eight-row cutoff. The setting changed, but the timing test requires a measured change in cadence.
 
@@ -86,25 +86,7 @@ In a separate supervised boot, the shorter window returned both complete frames 
 
 The [720p stream trial patch](720p-stream-trial.patch) contains the tested shorter sensor window, two preloaded output buffers with reuse, and a stream checker that accepts 720p. On board `815D` with Debian kernel `6.1.0-59-amd64`, one live run delivered 88 complete frames in 3.025 seconds, approximately 28.8 frames per second between the first and last frame. All 87 adjacent pairs differed, the video-device sequence showed zero gaps, and the longest interval was 38.7 milliseconds. Aggregate processor utilization over the capture command was 20.3%. The checker compared frames in memory. Stream-off, firmware termination, memory mapping restoration, and sensor standby were verified.
 
-Apply the patch from the repository root in a clean checkout before building the modules. Follow the [build-from-source instructions](../../INSTALL.md#build-from-source) and use the supervised one-time test boot. Build the patched checker on the build machine and copy it to the tablet alongside the four modules.
-
-```bash
-git apply --check tests/v4l2/720p-stream-trial.patch
-git apply tests/v4l2/720p-stream-trial.patch
-cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/v4l2/check-stream.c -o check-stream
-```
-
-In the trial boot, use these module options in place of the standard capture options in the installation guide. Set `node` to the device listed under `AtomISP VGA diagnostic`. Run the following as root after loading the video dependencies.
-
-```bash
-insmod "$MODULES/mt9m114_id_test.ko" reset_gpio=1 managed=1 scene=1 \
-    scene_manual=1 scene_exposure_lines=200 hd_short_window=1 hd_trial_frame_lines=775
-insmod "$MODULES/atomisp_vga_v4l2.ko" continuous=1 stream_seconds=5 hd_pair_trial=1
-v4l2-ctl -d "$node" --set-fmt-video=width=1280,height=720,pixelformat=BA10
-"$MODULES/check-stream" "$node" 3
-```
-
-Check for successful firmware termination and verified sensor standby before returning to the stock boot. This result covers a three-second supervised raw capture. For routine use, the unpatched driver provides 720p snapshots and 640 × 480 streaming.
+The [historical reproduction instructions](https://github.com/neilrichins/intel-atomisp-linux-webcam-driver/blob/dbbe1b39745ec8db682f77ec38d07eab90a870c5/tests/v4l2/README.md#experimental-live-720p-stream) apply to the original trial checkout. Use [Stream and reopen](#stream-and-reopen) for the integrated driver.
 
 ## Capture a live scene
 
@@ -135,11 +117,12 @@ On HP board `815D` with Debian kernel `6.1.0-59-amd64`, three separate 720p live
 
 ## Stream and reopen
 
-Use the same supervised boot and managed live sensor mode. Load the video module with `continuous=1`. Compile the stream checker from this directory. It compares successive frames in memory, checks their size and timestamps, reports sequence gaps, and explicitly stops the stream. It writes no images or video to disk. Point the camera at a changing scene and set `node` to the diagnostic device.
+Use the same supervised boot and managed live sensor mode. Load the video module with `continuous=1` and set `node` to the diagnostic device. The managed live sensor requires manual exposure for 720p. Select 1280 × 720 as shown or use 640 × 480. Compile the stream checker from this directory. It compares successive frames in memory, checks their size and timestamps, reports sequence gaps, and explicitly stops the stream. Point the camera at a changing scene.
 
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic check-stream.c -o /tmp/atomisp-check-stream
 insmod ./atomisp_vga_v4l2.ko continuous=1
+v4l2-ctl -d "$node" --set-fmt-video=width=1280,height=720,pixelformat=BA10
 timeout 15s /tmp/atomisp-check-stream "$node" 10
 timeout 15s /tmp/atomisp-check-stream "$node" 10
 rmmod atomisp_vga_v4l2
@@ -147,6 +130,8 @@ rmmod mt9m114_id_test
 ```
 
 Check for two `STREAMOFF succeeded` reports and two `AtomISP streaming completed` lines with result `0`. Confirm firmware termination and sensor standby after both streams. The default streaming limit is 20 seconds per stream start. The `stream_seconds` module parameter accepts 1 through 90 for supervised tests. The driver reports a queue error if the limit expires. When the application has no buffer queued, the driver discards the frame and leaves a gap in V4L2 sequence numbers.
+
+The `v0.1.0-test.2` modules captured matching reference color-bar snapshots at both resolutions and streamed 75 complete color-bar frames at 1280 × 720 and 60 at 640 × 480. With the same live sensor bind, the device then streamed 347 frames over 12.027 seconds at 1280 × 720, switched to 319 frames over 5.006 seconds at 640 × 480, and returned to 1280 × 720 for 145 frames over 5.006 seconds. None of the live runs reported a sequence gap. The longest gaps in the two 720p runs were 36.4 and 43.5 milliseconds. The capture command used 15.3% and 11.4% aggregate processor time in those runs. All seven captures verified firmware termination, memory mapping restoration, and sensor standby.
 
 ## Live color preview with FFplay
 
@@ -156,7 +141,8 @@ Use the supervised streaming setup above. Choose the sensor's built-in color bar
 cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic ba10-to-grbg16.c -o /tmp/atomisp-ba10-to-grbg16
 sudo -v
 set -o pipefail
-sudo v4l2-ctl --device "$node" --stream-mmap=4 --stream-poll \
+sudo v4l2-ctl --device "$node" --set-fmt-video=width=640,height=480,pixelformat=BA10 \
+    --stream-mmap=4 --stream-poll \
     --stream-count=180 --stream-to=- |
     /tmp/atomisp-ba10-to-grbg16 3 |
     ffmpeg -hide_banner -loglevel warning -f rawvideo -pixel_format bayer_grbg16le \

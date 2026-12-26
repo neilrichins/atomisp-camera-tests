@@ -27,7 +27,8 @@ if ! grep -Fxq 'AtomISP VGA diagnostic' "/sys/class/video4linux/${sensor##*/}/na
 fi
 
 # Select every third frame before demosaicing to keep the tablet's CPU load bounded.
-v4l2-ctl --device "$sensor" --stream-mmap=4 --stream-poll --stream-count="$frame_count" --stream-to=- |
+v4l2-ctl --device "$sensor" --set-fmt-video=width=640,height=480,pixelformat=BA10 \
+    --stream-mmap=4 --stream-poll --stream-count="$frame_count" --stream-to=- |
     "$converter" 3 |
     ffmpeg -hide_banner -loglevel warning -nostdin -filter_threads 1 \
         -f rawvideo -pixel_format bayer_grbg16le -video_size 640x480 -framerate 14 -i pipe:0 \

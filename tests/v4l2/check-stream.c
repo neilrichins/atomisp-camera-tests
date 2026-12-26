@@ -15,7 +15,6 @@
 #include <linux/videodev2.h>
 
 #define BUFFER_COUNT 4
-#define FRAME_BYTES (640 * 480 * 2)
 #define US_PER_SECOND 1000000ULL
 
 struct mapping {
@@ -70,7 +69,7 @@ static int queue_buffers(int fd, struct mapping maps[BUFFER_COUNT])
 }
 
 static int read_stream(int fd, const struct mapping maps[BUFFER_COUNT], unsigned long seconds,
-		       unsigned char *previous)
+		       unsigned char *previous, size_t frame_bytes)
 {
 	struct pollfd poller = { .fd = fd, .events = POLLIN };
 	uint64_t first = 0, last = 0, longest_gap = 0;
@@ -92,8 +91,8 @@ static int read_stream(int fd, const struct mapping maps[BUFFER_COUNT], unsigned
 		}
 		if (CAMERA_IOCTL(fd, VIDIOC_DQBUF, &frame) < 0)
 			return -1;
-		if (frame.index >= BUFFER_COUNT || frame.bytesused != FRAME_BYTES ||
-		    maps[frame.index].length < FRAME_BYTES || (frame.flags & V4L2_BUF_FLAG_ERROR) ||
+		if (frame.index >= BUFFER_COUNT || frame.bytesused != frame_bytes ||
+		    maps[frame.index].length < frame_bytes || (frame.flags & V4L2_BUF_FLAG_ERROR) ||
 		    (frame.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) != V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
 			fprintf(stderr, "Invalid frame or timestamp flags\n");
 			return -1;
@@ -111,9 +110,9 @@ static int read_stream(int fd, const struct mapping maps[BUFFER_COUNT], unsigned
 			if (timestamp - last > longest_gap)
 				longest_gap = timestamp - last;
 			gaps += frame.sequence - sequence - 1;
-			changed += memcmp(previous, maps[frame.index].data, FRAME_BYTES) != 0;
+			changed += memcmp(previous, maps[frame.index].data, frame_bytes) != 0;
 		}
-		memcpy(previous, maps[frame.index].data, FRAME_BYTES);
+		memcpy(previous, maps[frame.index].data, frame_bytes);
 		sequence = frame.sequence;
 		last = timestamp;
 		frames++;
@@ -138,35 +137,39 @@ int main(int argc, char **argv)
 	char *end;
 	unsigned long seconds;
 	int fd, result = EXIT_FAILURE;
-	unsigned char *previous;
+	unsigned char *previous = NULL;
+	size_t frame_bytes;
 
 	if (argc != 3)
 		goto usage;
 	seconds = strtoul(argv[2], &end, 10);
 	if (*end || seconds < 1 || seconds > 15)
 		goto usage;
-	previous = malloc(FRAME_BYTES);
-	if (!previous) {
-		perror("malloc");
-		return EXIT_FAILURE;
-	}
 	fd = open(argv[1], O_RDWR | O_NONBLOCK);
 	if (fd < 0) {
 		perror(argv[1]);
-		free(previous);
 		return EXIT_FAILURE;
 	}
 	if (CAMERA_IOCTL(fd, VIDIOC_G_FMT, &format) < 0)
 		goto out;
-	if (format.fmt.pix.width != 640 || format.fmt.pix.height != 480 ||
-	    format.fmt.pix.pixelformat != V4L2_PIX_FMT_SGRBG10 ||
-	    format.fmt.pix.bytesperline != 1280 || format.fmt.pix.sizeimage != FRAME_BYTES) {
-		fprintf(stderr, "Expected 640 × 480 BA10 with a 1280-byte stride\n");
+	const struct v4l2_pix_format *pix = &format.fmt.pix;
+
+	frame_bytes = (size_t)pix->width * pix->height * 2;
+	if (!((pix->width == 640 && pix->height == 480) ||
+	      (pix->width == 1280 && pix->height == 720)) ||
+	    pix->pixelformat != V4L2_PIX_FMT_SGRBG10 ||
+	    pix->bytesperline != pix->width * 2 || pix->sizeimage != frame_bytes) {
+		fprintf(stderr, "Expected 16-bit BA10 buffers at 640x480 or 1280x720\n");
+		goto out;
+	}
+	previous = malloc(frame_bytes);
+	if (!previous) {
+		perror("malloc");
 		goto out;
 	}
 	if (queue_buffers(fd, maps) || CAMERA_IOCTL(fd, VIDIOC_STREAMON, &type) < 0)
 		goto out;
-	if (!read_stream(fd, maps, seconds, previous))
+	if (!read_stream(fd, maps, seconds, previous, frame_bytes))
 		result = EXIT_SUCCESS;
 	if (CAMERA_IOCTL(fd, VIDIOC_STREAMOFF, &type) < 0)
 		result = EXIT_FAILURE;

@@ -558,7 +558,7 @@ struct byt_fw_copy_layout {
 	u32 second_descriptor;
 };
 
-static struct byt_fw_copy_layout byt_copy_layout(bool vga, bool hd)
+static struct byt_fw_copy_layout byt_copy_layout(bool vga, bool hd, bool hd_stream)
 {
 	struct byt_fw_copy_layout layout = {
 		.width = vga ? ATOMISP_VGA_WIDTH : BYT_FW_COPY_FRAME_WIDTH,
@@ -576,6 +576,12 @@ static struct byt_fw_copy_layout byt_copy_layout(bool vga, bool hd)
 	layout.frame_pages = DIV_ROUND_UP(layout.height * layout.stride, SZ_4K);
 	layout.input = BYT_FW_OUTPUT_FRAME_ADDRESS + layout.frame_pages * SZ_4K;
 	layout.second_descriptor = layout.input + BYT_FW_COPY_INPUT_COUNT * layout.input_pages * SZ_4K;
+	if (hd_stream) {
+		/* Keep the output pair below one leaf boundary and the receiver pair above it. */
+		layout.second_descriptor = layout.input;
+		layout.input = ALIGN(layout.second_descriptor + (1 + layout.frame_pages) * SZ_4K,
+				     BYT_MMU_ENTRIES * SZ_4K);
+	}
 	return layout;
 }
 
@@ -668,7 +674,7 @@ struct byt_handoff_state {
 };
 
 static int byt_fw_enqueue(void __iomem *desc, void __iomem *elements, u8 capacity,
-			  u32 value, struct byt_fw_ring_state *ring)
+			  u32 value, struct byt_fw_ring_state *ring, bool allow_pending_output)
 {
 	u8 size = readb(desc);
 	u8 start = readb(desc + 2);
@@ -676,7 +682,8 @@ static int byt_fw_enqueue(void __iomem *desc, void __iomem *elements, u8 capacit
 	void __iomem *entry;
 
 	/* Firmware initializes the descriptor. Only the producer end is host-owned. */
-	if (size != capacity || start != end || end >= size)
+	if (size != capacity || start >= size || end >= size ||
+	    (start != end && !(allow_pending_output && (start + 1) % size == end)))
 		return -EPROTO;
 	ring->old_index = end;
 	ring->new_index = (end + 1) % size;
@@ -715,7 +722,7 @@ static int byt_fw_notify(void __iomem *dmem, struct byt_fw_ring_state *events, u
 	int ret;
 
 	ret = byt_fw_enqueue(dmem + BYT_FW_PSYS_DESC, dmem + BYT_FW_PSYS_ELEMENTS,
-			     BYT_FW_PSYS_QUEUE_SIZE, event, events);
+			     BYT_FW_PSYS_QUEUE_SIZE, event, events, false);
 	if (ret)
 		return ret;
 	ret = readb_poll_timeout(dmem + BYT_FW_PSYS_DESC + 2, consumed,
@@ -778,6 +785,7 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 	struct atomisp_byt_pm *pm = trial->pm;
 	struct byt_fw_ring_state *events = &handoff->events;
 	const bool streaming = trial->capture && trial->capture->should_stop;
+	const bool hd_streaming = streaming && trial->capture->hd;
 	unsigned int target = trial->copy_burst ? BYT_FW_COPY_BURST_FRAMES : (trial->copy_pair ? 2 : 1);
 	unsigned int timeout_ms = trial->copy_burst ? BYT_FW_COPY_BURST_MS : BYT_FW_COPY_FRAME_MS;
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
@@ -862,12 +870,12 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 				last_done = ktime_get_ns();
 				if (!completed)
 					first_done = last_done;
-				if (streaming || completed + 1 < target) {
+				if (!hd_streaming && (streaming || completed + 1 < target)) {
 					u32 next = descriptors[(slot + 1) % ARRAY_SIZE(descriptors)];
 
 					ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC,
 							     dmem + BYT_FW_OUTPUT_ELEMENTS,
-							     BYT_FW_OUTPUT_QUEUE_SIZE, next, &handoff->output);
+							     BYT_FW_OUTPUT_QUEUE_SIZE, next, &handoff->output, false);
 					if (!ret)
 						ret = byt_fw_notify(dmem, events, BYT_FW_OUTPUT_EVENT);
 					if (ret)
@@ -904,6 +912,16 @@ static int byt_fw_wait_for_frame(struct byt_mmu_trial *trial, void __iomem *dmem
 						memset(buffer, 0, PAGE_SIZE);
 						put_unaligned_le32(address, buffer);
 						clflush_cache_range(buffer, PAGE_SIZE);
+						if (hd_streaming) {
+							ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC,
+									     dmem + BYT_FW_OUTPUT_ELEMENTS,
+									     BYT_FW_OUTPUT_QUEUE_SIZE, descriptors[slot],
+									     &handoff->output, true);
+							if (!ret)
+								ret = byt_fw_notify(dmem, events, BYT_FW_OUTPUT_EVENT);
+							if (ret)
+								break;
+						}
 					}
 				}
 				trial->burst_completed = ++completed;
@@ -1012,7 +1030,7 @@ static int byt_test_buffer_handoff(struct byt_mmu_trial *trial, void __iomem *dm
 	if (output_queue) {
 		ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC, dmem + BYT_FW_OUTPUT_ELEMENTS,
 				     BYT_FW_OUTPUT_QUEUE_SIZE, BYT_FW_OUTPUT_DESCRIPTOR_ADDRESS,
-				     &state->output);
+				     &state->output, false);
 		if (ret) {
 			pci_err(pm->graphics, "AtomISP output descriptor enqueue failed: %d\n", ret);
 			return ret;
@@ -1031,6 +1049,19 @@ static int byt_test_buffer_handoff(struct byt_mmu_trial *trial, void __iomem *dm
 	else
 		pci_info(pm->graphics, "AtomISP firmware consumed the port 1 MIPI buffer-ready event (queue %u -> %u)\n",
 			 state->events.old_index, state->events.new_index);
+	if (trial->capture && trial->capture->hd && trial->capture->should_stop) {
+		/* Preload the second output into the fresh ring before the pipeline starts. */
+		ret = byt_fw_enqueue(dmem + BYT_FW_OUTPUT_DESC, dmem + BYT_FW_OUTPUT_ELEMENTS,
+				     BYT_FW_OUTPUT_QUEUE_SIZE, trial->layout.second_descriptor,
+				     &state->output, true);
+		if (!ret)
+			ret = byt_fw_notify(dmem, &state->events, BYT_FW_OUTPUT_EVENT);
+		if (ret) {
+			pci_err(pm->graphics, "AtomISP second output preload failed: %d\n", ret);
+			return ret;
+		}
+		byt_fw_trace_copy(trial, dmem, "before-pipeline-start");
+	}
 	return trial->copy_idle ? byt_fw_test_copy(trial, dmem, state) : 0;
 }
 
@@ -2034,7 +2065,8 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		.copy_burst = copy_burst,
 		.copy_scene = copy_scene,
 		.capture = capture,
-		.layout = byt_copy_layout(copy_vga, capture && capture->hd),
+		.layout = byt_copy_layout(copy_vga, capture && capture->hd,
+					  capture && capture->hd && capture->should_stop),
 	};
 	const struct byt_fw_copy_layout *layout = &trial.layout;
 	struct page **pages, **data;
@@ -2188,12 +2220,14 @@ static int byt_trial_mmu_bases(struct atomisp_byt_pm *pm, unsigned int data_page
 		if (!ret)
 			ret = frame_result;
 	}
-	if (!ret && capture && capture->hd) {
+
+	if (!ret && capture && capture->hd && !capture->should_stop) {
 		if (!trial.frame_returned || trial.burst_completed != 1)
 			ret = -ENODATA;
 		else
 			byt_fw_copy_scene(capture->pixels, trial.burst_frames[0], layout);
 	}
+
 free_pages:
 	while (allocated)
 		__free_page(pages[--allocated]);
@@ -2222,7 +2256,8 @@ static int byt_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
 	};
 	const u8 *data;
 	unsigned int data_pages = BYT_FW_PAGES;
-	const struct byt_fw_copy_layout layout = byt_copy_layout(true, capture && capture->hd);
+	const struct byt_fw_copy_layout layout = byt_copy_layout(true, capture && capture->hd,
+							     capture && capture->hd && capture->should_stop);
 	int ret;
 
 	if (operation != ATOMISP_FW_STAGE)
@@ -2240,6 +2275,8 @@ static int byt_trial_firmware(struct atomisp_byt_pm *pm, struct device *device,
 	if (operation == ATOMISP_FW_COPY_VGA_PAIR || operation == ATOMISP_FW_COPY_VGA_BURST ||
 	    operation == ATOMISP_FW_COPY_VGA_SCENE)
 		data_pages += 1 + layout.frame_pages;
+	if (capture && capture->hd && capture->should_stop)
+		data_pages = layout.input / SZ_4K + BYT_FW_COPY_INPUT_COUNT * layout.input_pages - 1;
 
 	ret = request_firmware_direct(&firmware, BYT_FW_NAME, device);
 	if (ret)
@@ -2291,7 +2328,7 @@ int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture)
 	if (!capture || !capture->start_sensor || !capture->stop_sensor)
 		return -EINVAL;
 	if (capture->should_stop) {
-		if (capture->hd || !capture->get_frame || !capture->frame_ready ||
+		if (!capture->get_frame || !capture->frame_ready ||
 		    !capture->stream_seconds || capture->stream_seconds > ATOMISP_VGA_MAX_STREAM_SECONDS)
 			return -EINVAL;
 	} else if (!capture->pixels) {
@@ -2315,7 +2352,8 @@ int atomisp_byt_pm_capture_vga(const struct atomisp_vga_capture *capture)
 	if (ret)
 		goto unlock;
 	ret = byt_trial_firmware(pm, &pm->graphics->dev,
-				 capture->hd ? ATOMISP_FW_COPY_VGA : ATOMISP_FW_COPY_VGA_SCENE, capture);
+				 capture->hd && !capture->should_stop ? ATOMISP_FW_COPY_VGA :
+							      ATOMISP_FW_COPY_VGA_SCENE, capture);
 	if (pm->model.state == ATOMISP_ACTIVE) {
 		int suspend_ret = transition_locked(pm, BYT_ISP_POWER_ON, atomisp_suspend);
 

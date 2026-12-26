@@ -42,7 +42,7 @@ Use `stream_observe_ms=1600` to keep the color bars running while a separate rec
 
 Add `scene=1` to the full-size bounded stream test to select normal sensor operation. Add `scene_manual=1` to select manual exposure with a default of 450 lines and twice-unity analog gain. Color bars remain the default. Use the [live-scene capture trial](../ownership/README.md#opt-in-live-scene-export) to retrieve the raw output from the imaging processor.
 
-Set `scene_exposure_lines` when loading the sensor module or write a new value after stopping a managed capture. The accepted range is 1 to 1,278 lines in the 640 × 480 mode. The 1280 × 720 snapshot mode accepts up to 773 lines. A value within the parameter's write range can still be rejected when starting a 720p capture. The driver checks this before starting the imaging unit and uses the same exposure value throughout that capture. The sensor log records the requested setting and the register readback.
+Set `scene_exposure_lines` when loading the sensor module or write a new value after stopping a managed capture. The accepted range is 1 to 1,278 lines in the 640 × 480 mode and 1 to 773 lines for 1280 × 720 snapshots and streams. A value within the parameter's write range can still be rejected when starting a 720p capture. The driver checks this before starting the imaging unit and uses the same exposure value throughout that capture. The sensor log records the requested setting and the register readback.
 
 ```bash
 printf '%s\n' 150 | sudo tee /sys/module/mt9m114_id_test/parameters/scene_exposure_lines

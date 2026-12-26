@@ -92,7 +92,7 @@ static int vga_get_fmt(struct file *file, void *priv, struct v4l2_format *format
 
 static int vga_try_fmt(struct file *file, void *priv, struct v4l2_format *format)
 {
-	bool hd = !continuous && format->fmt.pix.width == ATOMISP_HD_WIDTH &&
+	bool hd = format->fmt.pix.width == ATOMISP_HD_WIDTH &&
 		  format->fmt.pix.height == ATOMISP_HD_HEIGHT;
 
 	return vga_format(format, hd);
@@ -109,7 +109,7 @@ static int vga_set_fmt(struct file *file, void *priv, struct v4l2_format *format
 
 static int vga_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *size)
 {
-	if (size->index > 1 || (size->index && continuous) ||
+	if (size->index > 1 ||
 	    size->pixel_format != V4L2_PIX_FMT_SGRBG10)
 		return -EINVAL;
 	size->type = V4L2_FRMSIZE_TYPE_DISCRETE;
